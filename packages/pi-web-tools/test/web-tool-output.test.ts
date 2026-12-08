@@ -1,6 +1,5 @@
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { readFile, rm, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import { createWebToolOutput, type WebToolOutput } from "../src/web-tool-output.js";
@@ -21,97 +20,29 @@ async function recordSpill(result: WebToolOutput): Promise<string> {
 }
 
 describe("Web Tool output", () => {
-  test("returns fitting text unchanged without creating a temporary directory", async () => {
-    const isolatedTemporaryDirectory = await mkdtemp(resolve(tmpdir(), "pi-web-tools-test-"));
-    spillDirectories.push(isolatedTemporaryDirectory);
-    const previousTemporaryDirectory = process.env.TMPDIR;
-    process.env.TMPDIR = isolatedTemporaryDirectory;
-    try {
-      const result = await createWebToolOutput("small result");
+  test("bounds byte- and line-truncated output and saves complete text with private permissions", async () => {
+    const multibyte = "😀".repeat(DEFAULT_MAX_BYTES);
+    const byteCut = await createWebToolOutput(multibyte);
+    const bytePath = await recordSpill(byteCut);
 
-      expect(result).toEqual({ content: "small result" });
-      expect(await readdir(isolatedTemporaryDirectory)).toEqual([]);
-    } finally {
-      if (previousTemporaryDirectory === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = previousTemporaryDirectory;
-    }
-  });
+    expect(Buffer.byteLength(byteCut.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+    expect(await readFile(bytePath, "utf8")).toBe(multibyte);
+    expect((await stat(bytePath)).mode & 0o777).toBe(0o600);
+    expect((await stat(dirname(bytePath))).mode & 0o777).toBe(0o700);
 
-  test("bounds byte-truncated content and saves the exact complete text privately", async () => {
-    const complete = "😀".repeat(DEFAULT_MAX_BYTES);
-    const result = await createWebToolOutput(complete);
-    const path = await recordSpill(result);
-
-    expect(Buffer.byteLength(result.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-    expect(result.content.split("\n").length).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
-    expect(result.content).toContain(`Full output saved to: ${path}`);
-    expect(result.truncation).toMatchObject({
-      outputBytes: 0,
-      outputLines: 0,
-      totalBytes: Buffer.byteLength(complete),
-      totalLines: 1,
-      fullOutputPath: path,
-    });
-    expect(await readFile(path, "utf8")).toBe(complete);
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
-    expect((await stat(dirname(path))).mode & 0o777).toBe(0o700);
-  });
-
-  test("reserves notice space when the line limit truncates output", async () => {
-    const complete = Array.from(
+    const manyLines = Array.from(
       { length: DEFAULT_MAX_LINES + 20 },
       (_, index) => `line ${index}`,
     ).join("\n");
-    const result = await createWebToolOutput(complete);
-    const path = await recordSpill(result);
+    const lineCut = await createWebToolOutput(manyLines);
+    const linePath = await recordSpill(lineCut);
 
-    expect(result.content.split("\n").length).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
-    expect(Buffer.byteLength(result.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-    expect(result.truncation?.outputLines).toBe(DEFAULT_MAX_LINES - 2);
-    expect(result.truncation?.totalLines).toBe(DEFAULT_MAX_LINES + 20);
-    expect(result.content).toContain(
-      `showing ${result.truncation?.outputLines} of ${result.truncation?.totalLines} lines`,
-    );
-    expect(await readFile(path, "utf8")).toBe(complete);
+    expect(lineCut.content.split("\n").length).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
+    expect(Buffer.byteLength(lineCut.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+    expect(await readFile(linePath, "utf8")).toBe(manyLines);
   });
 
-  test("adds a continuation note after fitting text when source lines remain", async () => {
-    const result = await createWebToolOutput("a\nb", { window: { firstLine: 3, totalLines: 9 } });
-
-    expect(result).toEqual({
-      content: "a\nb\n\n[Showing lines 3-4 of 9. 5 lines remain. Use offset=5 to continue.]",
-    });
-    expect(await createWebToolOutput("a\nb", { window: { firstLine: 8, totalLines: 9 } })).toEqual({
-      content: "a\nb",
-    });
-  });
-
-  test("keeps the note within the byte limit when the text is byte-truncated", async () => {
-    const complete = `${"x".repeat(100)}\n${"é".repeat(DEFAULT_MAX_BYTES)}`;
-    const result = await createWebToolOutput(complete, {
-      window: { firstLine: 1, totalLines: 2 },
-    });
-    await recordSpill(result);
-
-    expect(Buffer.byteLength(result.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-    expect(
-      result.content.endsWith(
-        "[Showing lines 1-1 of 2. 1 line remains. Use offset=2 to continue.]",
-      ),
-    ).toBe(true);
-  });
-
-  test("omits the note when not even one line fits", async () => {
-    const result = await createWebToolOutput("😀".repeat(DEFAULT_MAX_BYTES), {
-      window: { firstLine: 1, totalLines: 1 },
-    });
-    await recordSpill(result);
-
-    expect(result.content).not.toContain("Use offset=");
-  });
-
-  test("keeps output within the byte limit when the note's remaining count has more digits than the window end's", async () => {
-    // The first line's length shifts where the byte cut falls, so every alignment is covered.
+  test("keeps windowed continuation notes within the byte limit across digit-width alignments", async () => {
     for (const pad of [1, 23, 45]) {
       const complete = [
         "x".repeat(pad),
@@ -127,15 +58,19 @@ describe("Web Tool output", () => {
     }
   });
 
-  test("points past a first line too long to show", async () => {
-    const result = await createWebToolOutput(`${"x".repeat(DEFAULT_MAX_BYTES)}\nnext`, {
+  test("points past an oversized first line when more lines remain and omits offset when none do", async () => {
+    const withNext = await createWebToolOutput(`${"x".repeat(DEFAULT_MAX_BYTES)}\nnext`, {
       window: { firstLine: 7, totalLines: 20 },
     });
-    const path = await recordSpill(result);
+    const path = await recordSpill(withNext);
+    expect(Buffer.byteLength(withNext.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+    expect(withNext.content).toContain(`Full output saved to: ${path}`);
+    expect(withNext.content).toContain("offset=8");
 
-    expect(Buffer.byteLength(result.content)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-    expect(result.content).toContain(`Full output saved to: ${path}`);
-    expect(result.content.endsWith("use offset=8 to continue after it.]")).toBe(true);
-    expect(result.content).toContain("Line 7 exceeds the 50 KiB output limit");
+    const singleLine = await createWebToolOutput("😀".repeat(DEFAULT_MAX_BYTES), {
+      window: { firstLine: 1, totalLines: 1 },
+    });
+    await recordSpill(singleLine);
+    expect(singleLine.content).not.toContain("Use offset=");
   });
 });

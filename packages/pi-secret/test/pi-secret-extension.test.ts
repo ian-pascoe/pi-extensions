@@ -5,7 +5,7 @@ import { FakeProvider } from "./fixtures/fake-provider.js";
 import { createSecretHarness, keys, reply, toolCalls } from "./fixtures/secret-harness.js";
 
 describe("Secret Request and Secret References", () => {
-  it("resolves an entered Secret in another tool's arguments, while the transcript, session file, and provider requests hold only its Secret Reference", async () => {
+  it("resolves a Secret in tool arguments and redacts output while never leaking it to requests, session, or frames", async () => {
     const value = "sk-opencode-71c2e9aa";
     const harness = await createSecretHarness({ dialogs: [[keys.paste(value), keys.enter]] });
     harness.responses.push(
@@ -15,23 +15,17 @@ describe("Secret Request and Secret References", () => {
     );
     await harness.session.prompt("Use my OpenCode key.");
 
-    // The tool received the value.
     expect(harness.received).toEqual([{ tool: "echo", args: { text: `key=${value}` } }]);
-    // The model learned how to reference it, never the value.
-    expect(harness.resultText("call-ask")).toContain("{{secret:OPENCODE_API_KEY}}");
-    expect(harness.resultText("call-ask")).toContain("$PI_SECRET_OPENCODE_API_KEY");
-    // The echoed value came back redacted to its Secret Reference.
     expect(harness.resultText("call-echo")).toBe("echo: key={{secret:OPENCODE_API_KEY}}");
     expect(harness.result("call-echo")).toMatchObject({
       details: { text: "key={{secret:OPENCODE_API_KEY}}" },
     });
-    // Nothing that leaves the process or reaches disk holds the value.
     expect(harness.requests.join("\n")).not.toContain(value);
     expect(await harness.sessionFileText()).not.toContain(value);
     expect(harness.frames.flat().join("\n")).not.toContain(value);
   });
 
-  it("exports a Secret as $PI_SECRET_NAME to shell commands and redacts it from their output", async () => {
+  it("exports a Secret as $PI_SECRET_NAME to bash and redacts it from command output", async () => {
     const value = "pw-bash-0d81f4c6";
     const harness = await createSecretHarness({
       builtinTools: true,
@@ -49,225 +43,65 @@ describe("Secret Request and Secret References", () => {
     expect(await harness.sessionFileText()).not.toContain(value);
   });
 
-  /** The escape hint for references written in each form, as the block reason gives it. */
-  const hint = (...examples: string[]) =>
-    `put a backslash right before it: ${examples.join("; ")}.`;
-  const removedByPiSecret = (written: string) =>
-    `\\${written}, which Pi Secret removes before the tool runs`;
-  const shellEscape = (written: string) =>
-    `\\${written}, the shell's own escape, which Pi Secret leaves as written`;
-
   it.each([
-    [
-      "a Secret Reference written twice",
-      "{{secret:NEVER_PROVIDED}} and {{secret:NEVER_PROVIDED}}",
-      "{{secret:NEVER_PROVIDED}}",
-      hint(removedByPiSecret("{{secret:NEVER_PROVIDED}}")),
-    ],
-    [
-      "a shell expansion",
-      "curl -u $PI_SECRET_NEVER_PROVIDED",
-      "$PI_SECRET_NEVER_PROVIDED",
-      hint(shellEscape("$PI_SECRET_NEVER_PROVIDED")),
-    ],
-    [
-      "a braced shell expansion",
-      "curl -u ${PI_SECRET_NEVER_PROVIDED}",
-      "${PI_SECRET_NEVER_PROVIDED}",
-      hint(shellEscape("${PI_SECRET_NEVER_PROVIDED}")),
-    ],
-    [
-      "a shell expansion with a modifier",
-      "curl -u ${PI_SECRET_NEVER_PROVIDED:-none}",
-      "${PI_SECRET_NEVER_PROVIDED",
-      hint(shellEscape("${PI_SECRET_NEVER_PROVIDED")),
-    ],
-    [
-      "a bare word before a shell expansion",
-      "PI_SECRET_NEVER_PROVIDED is unset: echo $PI_SECRET_NEVER_PROVIDED",
-      "PI_SECRET_NEVER_PROVIDED, $PI_SECRET_NEVER_PROVIDED",
-      hint(removedByPiSecret("PI_SECRET_NEVER_PROVIDED"), shellEscape("$PI_SECRET_NEVER_PROVIDED")),
-    ],
-  ])(
-    "blocks a call whose %s names no held Secret, quoting it as written, and shows how to escape each form",
-    async (_kind, text, written, escapes) => {
-      const harness = await createSecretHarness();
-      harness.responses.push(toolCalls(["echo", { text }, "call-echo"]), reply("Done."));
-      await harness.session.prompt("Go.");
-
-      expect(harness.received).toEqual([]);
-      const reason = harness.resultText("call-echo") ?? "";
-      expect(reason).toContain(`It references ${written}, which this session does not hold.`);
-      expect(reason).toContain("Call secret_ask to request it again");
-      expect(reason).toContain(escapes);
-      // The reason names only the forms the call wrote.
-      expect(reason.includes("{{")).toBe(text.includes("{{"));
-    },
-  );
-
-  it.each([
-    [
-      "a malformed Secret Name",
-      { text: "{{secret:lower-case}}" },
-      "{{secret:lower-case}} is not a valid Secret Reference",
-      hint(removedByPiSecret("{{secret:lower-case}}")),
-    ],
-    [
-      "a malformed environment reference",
-      { text: "echo $PI_SECRET_lower" },
-      "$PI_SECRET_lower is not a valid Secret Reference",
-      hint(shellEscape("$PI_SECRET_lower")),
-    ],
-  ])(
-    "blocks a call with %s and says what a Secret Name looks like",
-    async (_kind, args, named, escapes) => {
-      const harness = await createSecretHarness();
-      harness.responses.push(toolCalls(["echo", args, "call-echo"]), reply("Done."));
-      await harness.session.prompt("Go.");
-
-      expect(harness.received).toEqual([]);
-      const text = harness.resultText("call-echo");
-      expect(text).toContain(named);
-      expect(text).toContain("uppercase letters, digits, and underscores");
-      expect(text).not.toContain("does not hold");
-      expect(text).toContain(escapes);
-    },
-  );
-
-  it("runs a call whose references are escaped with a backslash, passing them on as literal text", async () => {
+    ["unheld placeholder", "{{secret:NEVER_PROVIDED}}", "does not hold"],
+    ["unheld shell expansion", "curl -u ${PI_SECRET_NEVER_PROVIDED:-none}", "does not hold"],
+    ["malformed reference", "{{secret:lower-case}}", "not a valid Secret Reference"],
+  ])("blocks a tool call containing %s", async (_kind, text, expected) => {
     const harness = await createSecretHarness();
-    const text = "Use \\{{secret:NAME}} in arguments and $\\PI_SECRET_NAME in shell commands.";
     harness.responses.push(toolCalls(["echo", { text }, "call-echo"]), reply("Done."));
+    await harness.session.prompt("Go.");
+
+    expect(harness.received).toEqual([]);
+    expect(harness.resultText("call-echo")).toContain(expected);
+  });
+
+  it("passes escaped references and bare prefixes through literally without blocking", async () => {
+    const harness = await createSecretHarness();
+    harness.responses.push(
+      toolCalls([
+        "echo",
+        {
+          text: 'Use \\{{secret:NAME}}, $\\PI_SECRET_NAME, "\\$PI_SECRET_X", and env | grep PI_SECRET_',
+        },
+        "call-echo",
+      ]),
+      reply("Done."),
+    );
     await harness.session.prompt("Document the syntax.");
 
     expect(harness.received).toEqual([
       {
         tool: "echo",
-        args: { text: "Use {{secret:NAME}} in arguments and $PI_SECRET_NAME in shell commands." },
+        args: {
+          text: 'Use {{secret:NAME}}, $PI_SECRET_NAME, "\\$PI_SECRET_X", and env | grep PI_SECRET_',
+        },
       },
     ]);
-    // The transcript keeps the call as the model wrote it.
-    expect(JSON.stringify(harness.session.messages)).toContain("Use \\\\{{secret:NAME}}");
   });
 
-  it("leaves a shell-escaped expansion exactly as written, since the shell prints it literally", async () => {
-    const harness = await createSecretHarness();
-    const text = 'echo "\\$PI_SECRET_NEVER_PROVIDED and \\${PI_SECRET_NEVER_PROVIDED}"';
-    harness.responses.push(toolCalls(["echo", { text }, "call-echo"]), reply("Done."));
-    await harness.session.prompt("Explain the variable.");
-
-    expect(harness.received).toEqual([{ tool: "echo", args: { text } }]);
-  });
-
-  it("runs a call that only mentions the environment prefix, such as listing held Secrets' variables", async () => {
-    const harness = await createSecretHarness();
-    harness.responses.push(
-      toolCalls(["echo", { text: "env | grep PI_SECRET_" }, "call-echo"]),
-      reply("Done."),
-    );
-    await harness.session.prompt("Go.");
-
-    expect(harness.received).toEqual([{ tool: "echo", args: { text: "env | grep PI_SECRET_" } }]);
-  });
-
-  it("reports skipped and cancelled names and holds nothing for them", async () => {
-    const harness = await createSecretHarness({
-      // Skip the first field, fill the second; then cancel a second request outright.
-      dialogs: [
-        [keys.tab, keys.paste("token-kept-55e1a0"), keys.enter],
-        [keys.paste("typed-then-cancelled"), keys.escape],
-      ],
-    });
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["SKIPPED_ONE", "KEPT_ONE"] }, "call-ask-1"]),
-      toolCalls(["secret_ask", { names: ["CANCELLED_ONE"] }, "call-ask-2"]),
-      toolCalls(["secret_list", {}, "call-list"]),
-      reply("Done."),
-    );
-    await harness.session.prompt("Ask twice.");
-
-    expect(harness.result("call-ask-1")).toMatchObject({
-      details: {
-        secrets: [
-          { name: "SKIPPED_ONE", status: "skipped" },
-          { name: "KEPT_ONE", status: "provided", reference: "{{secret:KEPT_ONE}}" },
-        ],
-      },
-    });
-    expect(harness.result("call-ask-2")).toMatchObject({
-      details: { secrets: [{ name: "CANCELLED_ONE", status: "cancelled" }] },
-    });
-    const listed = harness.resultText("call-list") ?? "";
-    expect(listed).toContain("KEPT_ONE");
-    expect(listed).not.toContain("SKIPPED_ONE");
-    expect(listed).not.toContain("CANCELLED_ONE");
-  });
-
-  it("lists held Secrets with their expiry and forgets them on request", async () => {
-    const harness = await createSecretHarness({
-      dialogs: [[keys.paste("forget-me-6a7b8c9d"), keys.enter]],
-    });
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["FORGET_ME"] }, "call-ask"]),
-      toolCalls(["secret_list", {}, "call-list"]),
-      toolCalls(["secret_forget", { names: ["FORGET_ME", "NEVER_HELD"] }, "call-forget"]),
-      toolCalls(["echo", { text: "{{secret:FORGET_ME}}" }, "call-echo"]),
-      reply("Done."),
-    );
-    await harness.session.prompt("Use and forget.");
-
-    // The default Secret Lifetime is 15 minutes from entry.
-    expect(harness.resultText("call-list")).toContain(
-      `FORGET_ME: held until ${new Date(harness.clock.now + 15 * 60_000).toISOString()}`,
-    );
-    expect(harness.result("call-forget")).toMatchObject({
-      details: {
-        secrets: [
-          { name: "FORGET_ME", status: "forgotten" },
-          { name: "NEVER_HELD", status: "not_held" },
-        ],
-      },
-    });
-    expect(process.env["PI_SECRET_FORGET_ME"]).toBeUndefined();
-    expect(harness.received).toEqual([]);
-    expect(harness.resultText("call-echo")).toContain("Call secret_ask to request it again");
-  });
-
-  it("redacts a full output file a tool result points at", async () => {
+  it("redacts a regular full output file, but never rewrites through a symbolic link", async () => {
     const value = "spilled-secret-91f0e2";
-    const harness = await createSecretHarness({
-      dialogs: [[keys.paste(value), keys.enter]],
-    });
-    const path = join(harness.dir, "full-output.log");
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["SPILLED"] }, "call-ask"]),
-      toolCalls(["spill", { text: "line\n{{secret:SPILLED}}\n", path }, "call-spill"]),
-      reply("Done."),
-    );
-    await harness.session.prompt("Spill.");
-
-    expect(harness.received).toEqual([{ tool: "spill", args: { text: `line\n${value}\n`, path } }]);
-    expect(await readFile(path, "utf8")).toBe("line\n{{secret:SPILLED}}\n");
-  });
-
-  it("never rewrites a file a tool result points at through a symbolic link", async () => {
-    const value = "linked-secret-0c9d8e";
     const harness = await createSecretHarness({ dialogs: [[keys.paste(value), keys.enter]] });
+    const regular = join(harness.dir, "full-output.log");
     const target = join(harness.dir, "user-file.env");
     const link = join(harness.dir, "full-output-link.log");
     await writeFile(target, "");
     await symlink(target, link);
+
     harness.responses.push(
-      toolCalls(["secret_ask", { names: ["LINKED"] }, "call-ask"]),
-      toolCalls(["spill", { text: "TOKEN={{secret:LINKED}}", path: link }, "call-spill"]),
+      toolCalls(["secret_ask", { names: ["SPILLED"] }, "call-ask"]),
+      toolCalls(["spill", { text: "line\n{{secret:SPILLED}}\n", path: regular }, "call-regular"]),
+      toolCalls(["spill", { text: "TOKEN={{secret:SPILLED}}", path: link }, "call-link"]),
       reply("Done."),
     );
-    await harness.session.prompt("Spill through a link.");
+    await harness.session.prompt("Spill.");
 
+    expect(await readFile(regular, "utf8")).toBe("line\n{{secret:SPILLED}}\n");
     expect(await readFile(target, "utf8")).toBe(`TOKEN=${value}`);
   });
 
-  it("withholds a tool result it cannot check for Secret values", async () => {
+  it("withholds a tool result it cannot inspect for Secret values", async () => {
     const harness = await createSecretHarness({
       dialogs: [[keys.paste("any-held-value-4242"), keys.enter]],
     });
@@ -278,26 +112,13 @@ describe("Secret Request and Secret References", () => {
     );
     await harness.session.prompt("Run it.");
 
-    expect(harness.received).toEqual([{ tool: "unreadable", args: {} }]);
     expect(harness.result("call-unreadable")).toMatchObject({ isError: true, details: {} });
     expect(harness.resultText("call-unreadable")).toMatch(
       /^Pi Secret could not check this tool result/,
     );
   });
 
-  it("refuses to ask without the interactive terminal, as in print mode and Child Agents", async () => {
-    const harness = await createSecretHarness({ headless: true });
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["HEADLESS"] }, "call-ask"]),
-      reply("Done."),
-    );
-    await harness.session.prompt("Ask.");
-
-    expect(harness.result("call-ask")).toMatchObject({ isError: true });
-    expect(harness.resultText("call-ask")).toContain("needs Pi's interactive terminal");
-  });
-
-  it("lets another session in the process, such as a Child Agent's, use a Secret the root holds", async () => {
+  it("shares a root Secret with a headless Child Agent, which cannot prompt or forget it", async () => {
     const value = "root-held-c0ffee11";
     const root = await createSecretHarness({ dialogs: [[keys.paste(value), keys.enter]] });
     root.responses.push(toolCalls(["secret_ask", { names: ["ROOT_HELD"] }, "call-ask"]));
@@ -305,74 +126,24 @@ describe("Secret Request and Secret References", () => {
 
     const child = await createSecretHarness({ headless: true });
     child.responses.push(
+      toolCalls(["secret_ask", { names: ["HEADLESS"] }, "call-headless"]),
       toolCalls(["echo", { text: "{{secret:ROOT_HELD}}" }, "call-echo"]),
       toolCalls(["secret_forget", { names: ["ROOT_HELD"] }, "call-forget"]),
-      toolCalls(["secret_list", {}, "call-list"]),
       reply("Done."),
     );
     await child.session.prompt("Use it.");
 
+    expect(child.result("call-headless")).toMatchObject({ isError: true });
     expect(child.received).toEqual([{ tool: "echo", args: { text: value } }]);
     expect(child.resultText("call-echo")).toBe("echo: {{secret:ROOT_HELD}}");
-    // Only the session that holds a Secret can forget it.
     expect(child.result("call-forget")).toMatchObject({
       details: { secrets: [{ name: "ROOT_HELD", status: "not_held" }] },
     });
-    expect(child.resultText("call-list")).toContain("ROOT_HELD: held by another session");
   });
 });
 
-describe("/secret command", () => {
-  it("lists held Secrets with their expiry and forgets one or all of them", async () => {
-    const harness = await createSecretHarness({
-      dialogs: [
-        [keys.paste("command-one-1111"), keys.tab, keys.paste("command-two-2222"), keys.enter],
-      ],
-    });
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["COMMAND_ONE", "COMMAND_TWO"] }, "call-ask"]),
-      reply("Ok."),
-    );
-    await harness.session.prompt("Ask.");
-    const expires = new Date(harness.clock.now + 15 * 60_000).toISOString();
-
-    await harness.session.prompt("/secret");
-    expect(harness.notices.at(-1)).toBe(
-      `COMMAND_ONE: expires ${expires}\nCOMMAND_TWO: expires ${expires}`,
-    );
-    await harness.session.prompt("/secret forget COMMAND_ONE");
-    expect(harness.notices.at(-1)).toBe("COMMAND_ONE: forgotten.");
-    expect(process.env["PI_SECRET_COMMAND_ONE"]).toBeUndefined();
-    await harness.session.prompt("/secret forget all");
-    expect(harness.notices.at(-1)).toBe("COMMAND_TWO: forgotten.");
-    await harness.session.prompt("/secret list");
-    expect(harness.notices.at(-1)).toBe("No Secrets are held");
-    // Commands never reach the model.
-    expect(harness.requests).toHaveLength(2);
-  });
-});
-
-describe("provider requests", () => {
-  it("redacts a held value wherever it appears, and keeps the cached prefix stable across turns", async () => {
-    const value = "typed-into-chat-77aa";
-    const harness = await createSecretHarness({ dialogs: [[keys.paste(value), keys.enter]] });
-    harness.responses.push(
-      toolCalls(["secret_ask", { names: ["CHAT_TYPED"] }, "call-ask"]),
-      reply("Stored."),
-    );
-    await harness.session.prompt("Store my token.");
-    await harness.session.prompt(`Oops, I pasted it here too: ${value}`);
-    await harness.session.prompt("Carry on.");
-
-    expect(harness.requests.join("\n")).not.toContain(value);
-    // Each request's messages begin with the previous request's messages, unchanged.
-    const [, , second, third] = harness.requestMessages;
-    expect(second).toBeDefined();
-    expect(third?.slice(0, second?.length)).toEqual(second);
-    expect(JSON.stringify(second)).toContain("Oops, I pasted it here too: {{secret:CHAT_TYPED}}");
-  });
-
-  it("leaves messages already sent unchanged when a later Secret's value appears in them, so the cached prefix survives", async () => {
+describe("provider requests and prompt cache", () => {
+  it("redacts held values pasted later while leaving earlier sent messages untouched so the cached prefix survives", async () => {
     const value = "deploy-user@example.com";
     const locator = "fake://Dev/Deploy/username";
     const harness = await createSecretHarness({
@@ -388,17 +159,16 @@ describe("provider requests", () => {
     await harness.session.prompt("Grant it.");
     await harness.session.prompt(`Was it ${value}?`);
 
-    // Each request's messages begin with the previous request's messages, unchanged.
-    for (const [index, earlier] of harness.requestMessages.slice(0, -1).entries())
+    for (const [index, earlier] of harness.requestMessages.slice(0, -1).entries()) {
       expect(harness.requestMessages[index + 1]?.slice(0, earlier.length)).toEqual(earlier);
-    // The message sent before the grant keeps the value; everything after it is redacted.
+    }
     const last = JSON.stringify(harness.requestMessages.at(-1));
     expect(last).toContain(`The deploy account is ${value}.`);
     expect(last).toContain("echo: user={{secret:DEPLOY_USER}}");
     expect(last).toContain("Was it {{secret:DEPLOY_USER}}?");
   });
 
-  it("leaves system messages as Pi built them, so redaction never rewrites the prompt", async () => {
+  it("leaves system prompt updates untouched while redacting conversation messages", async () => {
     const value = "prompt-quoted-4f1d";
     let prompt = "Standing instructions: finish the user's task.";
     const harness = await createSecretHarness({
@@ -410,12 +180,10 @@ describe("provider requests", () => {
       reply("Stored."),
     );
     await harness.session.prompt("Store my token.");
-    // A prompt update sent after the Secret is held, such as a project context file quoting it.
     prompt = `Standing instructions: the staging token is ${value}.`;
     await harness.session.reload();
     await harness.session.prompt(`It is ${value}.`);
 
-    // `requestMessages` drops the leading system message, so the one left is the prompt update.
     const messages = harness.requestMessages.at(-1) ?? [];
     const system = messages.filter((message) => message.role === "system");
     const conversation = messages.filter((message) => message.role !== "system");

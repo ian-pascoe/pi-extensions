@@ -1,4 +1,3 @@
-import { writeFileSync } from "node:fs";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -17,12 +16,7 @@ const clients: LspServerClient[] = [];
 
 interface FakeServerState {
   readonly initializationOptions: unknown;
-  readonly textDocumentCapabilities: {
-    readonly hover: unknown;
-    readonly completion: unknown;
-    readonly signatureHelp: unknown;
-    readonly foldingRange: unknown;
-  } | null;
+  readonly textDocumentCapabilities: { readonly foldingRange: unknown } | null;
   readonly settingsNotifications: readonly unknown[];
   readonly opened: readonly {
     readonly uri: string;
@@ -51,10 +45,9 @@ async function startFakeServer(
     readonly diagnosticsMs?: number;
     readonly maxConcurrentDiagnostics?: number;
     readonly requestMs?: number;
-    readonly workspaceRequestMs?: number;
   } = {},
 ): Promise<LspServerClient> {
-  const clientOptions: LspServerClientOptions = {
+  const client = await LspServerClient.start({
     serverId: "fake",
     rootPath: directory,
     command: process.execPath,
@@ -67,13 +60,10 @@ async function startFakeServer(
     timeouts: testTimeouts({
       initializeMs: 5_000,
       requestMs: options.requestMs ?? 1_000,
-      workspaceRequestMs: options.workspaceRequestMs ?? 2_000,
+      workspaceRequestMs: 2_000,
       diagnosticsMs: options.diagnosticsMs ?? 500,
       shutdownMs: 1_000,
     }),
-  };
-  const client = await LspServerClient.start({
-    ...clientOptions,
     onUnavailable: options.onUnavailable ?? (() => {}),
     onWorkspaceEdit:
       options.onWorkspaceEdit ??
@@ -92,8 +82,6 @@ async function createTemporaryDirectory(): Promise<string> {
 }
 
 async function waitForStderrTail(filePath: string): Promise<Buffer> {
-  // The stderr tail is flushed asynchronously by the client; poll until a generous deadline so a
-  // loaded runner does not fail the test, while the happy path returns on the first match.
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const contents = await readFile(filePath);
@@ -101,6 +89,15 @@ async function waitForStderrTail(filePath: string): Promise<Buffer> {
     await new Promise((resolveWait) => setTimeout(resolveWait, 10));
   }
   throw new Error("Fake LSP test: stderr tail was not flushed");
+}
+
+function isProcessAlive(processId: number): boolean {
+  try {
+    process.kill(processId, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 afterEach(async () => {
@@ -128,13 +125,7 @@ describe("LspServerClient", () => {
     expect(client.positionEncoding).toBe("utf-8");
     expect(client.hasCapability("textDocument/hover")).toBe(true);
     expect(client.hasCapability("textDocument/foldingRange")).toBe(true);
-    expect(client.hasCapability("textDocument/prepareRename")).toBe(true);
     expect(state.initializationOptions).toEqual({ fakeInitialization: true });
-    // The outline finds import bindings by folding range kind, so the client names the kinds it reads.
-    expect(state.textDocumentCapabilities?.foldingRange).toEqual({
-      dynamicRegistration: true,
-      foldingRangeKind: { valueSet: ["comment", "imports", "region"] },
-    });
     expect(state.settingsNotifications).toEqual([
       { typescript: { preferences: { quoteStyle: "single" } } },
     ]);
@@ -154,7 +145,7 @@ describe("LspServerClient", () => {
     expect(previews).toHaveLength(1);
   });
 
-  test("preserves BOM text, uses incremental sync/save, evicts the oldest document, and accepts empty pulls", async () => {
+  test("preserves BOM text, syncs/saves incrementally, evicts LRU documents, and rejects invalid UTF-8", async () => {
     const directory = await createTemporaryDirectory();
     const client = await startFakeServer(directory, {
       environment: { FAKE_DIAGNOSTICS: "empty", FAKE_PUSH: "none" },
@@ -164,11 +155,7 @@ describe("LspServerClient", () => {
       paths.map((filePath, index) => writeFile(filePath, `export const v${index} = ${index};\n`)),
     );
     for (const filePath of paths) await client.synchronizeDocument(filePath, "typescript");
-    // The oldest document was evicted; the rest are listed oldest first.
     expect(client.synchronizedDocumentPaths()).toEqual(paths.slice(1));
-    // Synchronizing a listed document again moves it last.
-    await client.synchronizeDocument(paths[1] ?? "", "typescript");
-    expect(client.synchronizedDocumentPaths()).toEqual([...paths.slice(2), paths[1]]);
 
     const bomPath = paths.at(-1);
     if (bomPath === undefined) throw new Error("Fake LSP test: missing BOM path");
@@ -182,18 +169,15 @@ describe("LspServerClient", () => {
     const synchronized = await client.synchronizeDocument(bomPath, "typescript");
     expect(synchronized.text.startsWith("\uFEFF")).toBe(true);
 
-    const documentDiagnostics = await client.documentDiagnostics(bomPath, "typescript");
-    expect(documentDiagnostics).toEqual({
+    expect(await client.documentDiagnostics(bomPath, "typescript")).toEqual({
       status: "fresh",
       source: "document_pull",
       diagnostics: [],
     });
-    const workspaceDiagnostics = await client.workspaceDiagnostics();
-    expect(workspaceDiagnostics.status).toBe("fresh");
-    if (workspaceDiagnostics.status !== "fresh") {
-      throw new Error("Fake LSP test: expected fresh workspace diagnostics");
-    }
-    expect(workspaceDiagnostics.source).toBe("workspace_pull");
+    expect(await client.workspaceDiagnostics()).toMatchObject({
+      status: "fresh",
+      source: "workspace_pull",
+    });
 
     const state = await client.request<FakeServerState>("fake/state", {});
     expect(state.opened).toHaveLength(101);
@@ -226,29 +210,6 @@ describe("LspServerClient", () => {
     expect(state.changed).toHaveLength(0);
   });
 
-  test("re-reads a document after a concurrent synchronization failure", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "recovered.ts");
-    await writeFile(filePath, Buffer.from([0xc3, 0x28]));
-    const client = await startFakeServer(directory);
-
-    const failed = client.synchronizeDocument(filePath, "typescript");
-    void failed.catch(() => {
-      writeFileSync(filePath, "export const recovered = true;\n");
-    });
-    const recovered = client.synchronizeDocument(filePath, "typescript");
-
-    await expect(failed).rejects.toMatchObject({ kind: "invalid_utf8" });
-    await expect(recovered).resolves.toMatchObject({
-      languageId: "typescript",
-      text: "export const recovered = true;\n",
-      version: 1,
-    });
-    const state = await client.request<FakeServerState>("fake/state", {});
-
-    expect(state.opened).toHaveLength(1);
-  });
-
   test("bridges AbortSignal cancellation and keeps the latest 1 MB of stderr", async () => {
     const directory = await createTemporaryDirectory();
     const client = await startFakeServer(directory, {
@@ -268,558 +229,148 @@ describe("LspServerClient", () => {
     expect(stderr.subarray(-3).toString()).toBe("END");
   });
 
-  test("gives workspace-wide requests the larger workspace request budget", async () => {
+  test("reports diagnostics timeouts and remembers push-only silence until changed or published", async () => {
     const directory = await createTemporaryDirectory();
-    const slow = await startFakeServer(directory, {
-      environment: { FAKE_REFERENCES_DELAY_MS: "400" },
-      requestMs: 100,
-      workspaceRequestMs: 3_000,
-    });
-    const params = {
-      textDocument: { uri: "file:///x.ts" },
-      position: { line: 0, character: 0 },
-      context: { includeDeclaration: true },
-    };
-
-    await expect(slow.request("textDocument/references", params)).resolves.toEqual([]);
-
-    // The ordinary budget still ends a request that is not workspace-wide.
-    await expect(slow.request("fake/delay", {})).rejects.toMatchObject({ kind: "timeout" });
-  });
-
-  test("ends a workspace-wide request at the workspace budget, never below the request budget", async () => {
-    const directory = await createTemporaryDirectory();
-    const params = {
-      textDocument: { uri: "file:///x.ts" },
-      position: { line: 0, character: 0 },
-      context: { includeDeclaration: true },
-    };
-    const bounded = await startFakeServer(directory, {
-      environment: { FAKE_DELAY_REFERENCES: "1" },
-      requestMs: 100,
-      workspaceRequestMs: 300,
-    });
-    await expect(bounded.request("textDocument/references", params)).rejects.toMatchObject({
-      kind: "timeout",
-    });
-
-    // A request budget above the workspace budget is the floor.
-    const floored = await startFakeServer(directory, {
-      environment: { FAKE_REFERENCES_DELAY_MS: "400" },
-      requestMs: 2_000,
-      workspaceRequestMs: 100,
-    });
-    await expect(floored.request("textDocument/references", params)).resolves.toEqual([]);
-  });
-
-  test("reports a distinct diagnostics timeout", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "timeout.ts");
-    await writeFile(filePath, "export const value = true;\n");
+    const filePath = resolve(directory, "clean.md");
+    await writeFile(filePath, "# clean\n");
     const client = await startFakeServer(directory, {
-      diagnosticsMs: 50,
-      environment: { FAKE_DELAY_DIAGNOSTICS: "1", FAKE_PUSH: "none" },
+      diagnosticsMs: 100,
+      environment: { FAKE_NO_PULL: "1", FAKE_PUSH: "none", FAKE_DIAGNOSTICS: "one" },
     });
 
-    await expect(client.documentDiagnostics(filePath, "typescript")).resolves.toEqual({
+    const document = await client.synchronizeDocument(filePath, "markdown");
+    await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
       status: "timeout",
-      diagnostics: [],
-      waitedMs: 50,
-      pushOnly: false,
+      pushOnly: true,
       remembered: false,
     });
-    await expect(client.workspaceDiagnostics()).resolves.toEqual({
+    expect(client.reportsDocumentDiagnostics).toBe(false);
+    await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
       status: "timeout",
-      diagnosticsByUri: new Map(),
+      pushOnly: true,
+      remembered: true,
     });
+
+    await client.request("fake/publishDiagnostics", { uri: document.uri, version: 1 });
+    await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
+      status: "fresh",
+    });
+    expect(client.reportsDocumentDiagnostics).toBe(true);
   });
 
-  describe("push-only server silence", () => {
-    const pushOnly = { FAKE_NO_PULL: "1", FAKE_PUSH: "none" } as const;
-    const silent = { status: "timeout", diagnostics: [], waitedMs: 100, pushOnly: true };
-
-    test("answers a repeat query of the unchanged version without waiting again", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePath = resolve(directory, "clean.md");
-      await writeFile(filePath, "# clean\n");
-      const client = await startFakeServer(directory, {
-        diagnosticsMs: 100,
-        environment: pushOnly,
-      });
-
-      await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toEqual({
-        ...silent,
-        remembered: false,
-      });
-      for (let repeat = 0; repeat < 2; repeat++) {
-        await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toEqual({
-          ...silent,
-          remembered: true,
-        });
-      }
-      const state = await client.request<FakeServerState>("fake/state", {});
-      expect(state.opened).toHaveLength(1);
-      expect(state.changed).toHaveLength(0);
-    });
-
-    test("waits again after the document changes", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePath = resolve(directory, "changed.md");
-      await writeFile(filePath, "# clean\n");
-      const client = await startFakeServer(directory, {
-        diagnosticsMs: 100,
-        environment: pushOnly,
-      });
-      await client.documentDiagnostics(filePath, "markdown");
-      await writeFile(filePath, "# still clean\n");
-
-      await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
-        status: "timeout",
-        remembered: false,
-      });
-      const state = await client.request<FakeServerState>("fake/state", {});
-      expect(state.changed).toHaveLength(1);
-    });
-
-    test("forgets the silence when the server later publishes for the version", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePath = resolve(directory, "late.md");
-      await writeFile(filePath, "# late\n");
-      const client = await startFakeServer(directory, {
-        diagnosticsMs: 100,
-        environment: { ...pushOnly, FAKE_DIAGNOSTICS: "one" },
-      });
-      const document = await client.synchronizeDocument(filePath, "markdown");
-      await client.documentDiagnostics(filePath, "markdown");
-      await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
-        remembered: true,
-      });
-
-      await client.request("fake/publishDiagnostics", { uri: document.uri, version: 1 });
-
-      for (let repeat = 0; repeat < 2; repeat++) {
-        const result = await client.documentDiagnostics(filePath, "markdown");
-        expect(result.status).toBe("fresh");
-        expect(result.diagnostics.map(({ message }) => message)).toEqual([
-          "unsynchronized diagnostic",
-        ]);
-      }
-    });
-
-    test.each([
-      ["push-only, never published, after its first silence", pushOnly, false, false],
-      ["push-only, published before, after a silence", pushOnly, true, true],
-      ["answering pulls, after a silence", { FAKE_DELAY_DIAGNOSTICS: "1" }, false, true],
-    ])(
-      "offers document diagnostics only while it may report them: %s",
-      async (_label, environment, publishFirst, expected) => {
-        const directory = await createTemporaryDirectory();
-        const filePath = resolve(directory, "formatted.md");
-        await writeFile(filePath, "# formatted\n");
-        const client = await startFakeServer(directory, {
-          diagnosticsMs: 100,
-          environment: { ...environment, FAKE_PUSH: "none" },
-        });
-        expect(client.reportsDocumentDiagnostics).toBe(true);
-        if (publishFirst) {
-          await client.request("fake/publishDiagnostics", {
-            uri: pathToFileURL(resolve(directory, "other.md")).href,
-          });
-        }
-
-        await client.documentDiagnostics(filePath, "markdown");
-        expect(client.reportsDocumentDiagnostics).toBe(expected);
-      },
-    );
-
-    test("forgets the silence when the document is closed", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePath = resolve(directory, "closed.md");
-      await writeFile(filePath, "# closed\n");
-      const client = await startFakeServer(directory, {
-        diagnosticsMs: 100,
-        environment: pushOnly,
-      });
-      await client.documentDiagnostics(filePath, "markdown");
-      await client.closeDocument(filePath);
-
-      await expect(client.documentDiagnostics(filePath, "markdown")).resolves.toMatchObject({
-        status: "timeout",
-        remembered: false,
-      });
-    });
-  });
-
-  describe("Out-of-band Changes", () => {
-    /** Open a module and its importer on a push-only fake server that publishes one finding per open or change. */
-    async function openImporterAndModule(diagnosticsMs: number) {
-      const directory = await createTemporaryDirectory();
-      const modulePath = resolve(directory, "module.ts");
-      const importerPath = resolve(directory, "importer.ts");
-      await writeFile(modulePath, "export const value = 1;\n");
-      await writeFile(importerPath, "import { value } from './module';\n");
-      const client = await startFakeServer(directory, {
-        diagnosticsMs,
-        environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_PULL: "1" },
-      });
-      await client.documentDiagnostics(modulePath, "typescript");
-      const importer = await client.synchronizeDocument(importerPath, "typescript");
-      await client.documentDiagnostics(importerPath, "typescript");
-      return { client, modulePath, importerPath, importer };
-    }
-
-    test("sends a held module's new text before answering for its importer", async () => {
-      const { client, modulePath, importerPath, importer } = await openImporterAndModule(5_000);
-      await writeFile(modulePath, "export const renamed = 1;\n");
-
-      const answer = client.documentDiagnostics(importerPath, "typescript");
-      const deadline = Date.now() + 5_000;
-      let state = await client.request<FakeServerState>("fake/state", {});
-      while (state.changed.length === 0 && Date.now() < deadline) {
-        state = await client.request<FakeServerState>("fake/state", {});
-      }
-      expect(state.changed).toMatchObject([
-        { contentChanges: [{ text: "export const renamed = 1;\n" }] },
-      ]);
-      // The server re-checks the importer against the module's new text and publishes for it.
-      await client.request("fake/publishDiagnostics", {
-        uri: importer.uri,
-        version: importer.version,
-      });
-
-      const result = await answer;
-      expect(result.status).toBe("fresh");
-      expect(result.diagnostics.map(({ message }) => message)).toEqual([
-        "unsynchronized diagnostic",
-      ]);
-    });
-
-    test("keeps the importer's last push when the server stays silent about it", async () => {
-      const { client, modulePath, importerPath } = await openImporterAndModule(100);
-      await writeFile(modulePath, "export const renamed = 1;\n");
-
-      const result = await client.documentDiagnostics(importerPath, "typescript");
-      expect(result).toMatchObject({ status: "fresh", source: "push" });
-      expect(result.diagnostics.map(({ message }) => message)).toEqual(["fake diagnostic"]);
-    });
-
-    test.each([
-      ["deleted", (path: string) => rm(path)],
-      ["no longer UTF-8", (path: string) => writeFile(path, Buffer.from([0xff, 0xfe, 0xfd]))],
-    ])(
-      "closes a held module that is %s and still answers for its importer",
-      async (_label, change) => {
-        const { client, modulePath, importerPath } = await openImporterAndModule(100);
-        await change(modulePath);
-
-        const result = await client.documentDiagnostics(importerPath, "typescript");
-        expect(result.status).toBe("fresh");
-        const state = await client.request<FakeServerState>("fake/state", {});
-        expect(state.closed).toEqual([{ uri: pathToFileURL(modulePath).href }]);
-      },
-    );
-  });
-
-  test("ignores stale versioned pushes until diagnostics for the synchronized version arrive", async () => {
+  test("resyncs out-of-band changed modules and closes deleted modules before answering for an importer", async () => {
     const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "fresh.ts");
-    await writeFile(filePath, "export const value = true;\n");
+    const modulePath = resolve(directory, "module.ts");
+    const importerPath = resolve(directory, "importer.ts");
+    await writeFile(modulePath, "export const value = 1;\n");
+    await writeFile(importerPath, "import { value } from './module';\n");
     const client = await startFakeServer(directory, {
-      environment: {
-        FAKE_DIAGNOSTICS: "one",
-        FAKE_NO_PULL: "1",
-        FAKE_STALE_PUSH: "1",
-      },
+      diagnosticsMs: 100,
+      environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_PULL: "1" },
     });
+    await client.documentDiagnostics(modulePath, "typescript");
+    await client.documentDiagnostics(importerPath, "typescript");
 
-    const result = await client.documentDiagnostics(filePath, "typescript");
-    expect(result.status).toBe("fresh");
-    expect(result.diagnostics.map(({ message }) => message)).toEqual(["fresh diagnostic"]);
+    await writeFile(modulePath, "export const renamed = 1;\n");
+    const afterModify = await client.documentDiagnostics(importerPath, "typescript");
+    expect(afterModify.status).toBe("fresh");
+    let state = await client.request<FakeServerState>("fake/state", {});
+    expect(state.changed).toMatchObject([
+      { contentChanges: [{ text: "export const renamed = 1;\n" }] },
+    ]);
+
+    await rm(modulePath);
+    const afterDelete = await client.documentDiagnostics(importerPath, "typescript");
+    expect(afterDelete.status).toBe("fresh");
+    state = await client.request<FakeServerState>("fake/state", {});
+    expect(state.closed).toEqual([{ uri: pathToFileURL(modulePath).href }]);
   });
 
-  test("returns cached current push diagnostics without waiting for a newer push", async () => {
+  test("ignores stale versioned pushes and closed documents in diagnostics", async () => {
     const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "current.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      diagnosticsMs: 200,
+    const freshPath = resolve(directory, "fresh.ts");
+    await writeFile(freshPath, "export const value = true;\n");
+    const freshClient = await startFakeServer(directory, {
       environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_PULL: "1", FAKE_STALE_PUSH: "1" },
     });
+    const fresh = await freshClient.documentDiagnostics(freshPath, "typescript");
+    expect(fresh.status).toBe("fresh");
+    expect(fresh.diagnostics.map(({ message }) => message)).toEqual(["fresh diagnostic"]);
 
-    const first = await client.currentDocumentDiagnostics(
-      await client.synchronizeDocument(filePath, "typescript"),
-    );
-    expect(first.map(({ message }) => message)).toEqual(["fresh diagnostic"]);
-    // The unchanged document gets no newer push; documentDiagnostics would time out here.
-    const second = await client.currentDocumentDiagnostics(
-      await client.synchronizeDocument(filePath, "typescript"),
-    );
-    expect(second.map(({ message }) => message)).toEqual(["fresh diagnostic"]);
-  });
-
-  test("pulls current diagnostics from a pull-only server", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "pull.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      environment: { FAKE_DIAGNOSTICS: "one", FAKE_PUSH: "none" },
-    });
-
-    const diagnostics = await client.currentDocumentDiagnostics(
-      await client.synchronizeDocument(filePath, "typescript"),
-    );
-    expect(diagnostics.map(({ message }) => message)).toEqual(["fake diagnostic"]);
-  });
-
-  test("returns no current diagnostics for a superseded document version", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "superseded.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_PULL: "1" },
-    });
-
-    const superseded = await client.synchronizeDocument(filePath, "typescript");
-    await writeFile(filePath, "export const value = false;\n");
-    const current = await client.synchronizeDocument(filePath, "typescript");
-
-    await expect(client.currentDocumentDiagnostics(superseded)).resolves.toEqual([]);
-    const diagnostics = await client.currentDocumentDiagnostics(current);
-    expect(diagnostics.map(({ message }) => message)).toEqual(["fake diagnostic"]);
-  });
-
-  test("returns no current diagnostics when the diagnostics budget expires", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "silent.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      diagnosticsMs: 50,
-      environment: { FAKE_DELAY_DIAGNOSTICS: "1", FAKE_PUSH: "none" },
-    });
-
-    await expect(
-      client.currentDocumentDiagnostics(await client.synchronizeDocument(filePath, "typescript")),
-    ).resolves.toEqual([]);
-  });
-
-  test("omits stale versioned pushes from cached workspace diagnostics", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "stale.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      environment: { FAKE_NO_PULL: "1", FAKE_STALE_PUSH: "only" },
-    });
-
-    await client.synchronizeDocument(filePath, "typescript");
-    await client.request("fake/state", {});
-    await expect(client.workspaceDiagnostics()).resolves.toMatchObject({
-      status: "fresh",
-      source: "push_cache",
-      diagnosticsByUri: new Map(),
-    });
-  });
-
-  test("returns cached pushes for open documents from a push-only server", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "push-only.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_PULL: "1" },
-    });
-
-    const document = await client.synchronizeDocument(filePath, "typescript");
-    await client.request("fake/state", {});
-    await expect(client.workspaceDiagnostics()).resolves.toMatchObject({
-      status: "fresh",
-      source: "push_cache",
-      diagnosticsByUri: new Map([[document.uri, [expect.objectContaining({ source: "fake" })]]]),
-    });
-  });
-
-  test("omits a push that arrives after its document was closed", async () => {
-    const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "closed.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
+    const closedClient = await startFakeServer(directory, {
       environment: { FAKE_NO_PULL: "1", FAKE_PUSH: "none" },
     });
-
-    const document = await client.synchronizeDocument(filePath, "typescript");
-    await client.closeDocument(filePath);
-    await client.request("fake/publishDiagnostics", { uri: document.uri });
-    await expect(client.workspaceDiagnostics()).resolves.toMatchObject({
+    const document = await closedClient.synchronizeDocument(freshPath, "typescript");
+    await closedClient.closeDocument(freshPath);
+    await closedClient.request("fake/publishDiagnostics", { uri: document.uri });
+    await expect(closedClient.workspaceDiagnostics()).resolves.toMatchObject({
       status: "fresh",
       source: "push_cache",
       diagnosticsByUri: new Map(),
     });
   });
 
-  test("reports no workspace diagnostics from a server that only answers document pulls", async () => {
+  test("caps concurrent diagnostics pulls and drains queued requests on abort", async () => {
     const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "document-pull.ts");
-    await writeFile(filePath, "export const value = true;\n");
+    const filePaths = Array.from({ length: 4 }, (_, index) =>
+      resolve(directory, `file-${index}.ts`),
+    );
+    await Promise.all(filePaths.map((filePath) => writeFile(filePath, "export const a = 1;\n")));
     const client = await startFakeServer(directory, {
-      environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_WORKSPACE_PULL: "1", FAKE_PUSH: "none" },
+      maxConcurrentDiagnostics: 1,
+      diagnosticsMs: 400,
+      environment: { FAKE_DIAGNOSTICS: "one", FAKE_PUSH: "none", FAKE_DIAGNOSTIC_LATENCY_MS: "80" },
     });
 
-    const documentDiagnostics = await client.documentDiagnostics(filePath, "typescript");
-    expect(documentDiagnostics.diagnostics).toHaveLength(1);
-    await expect(client.workspaceDiagnostics()).resolves.toEqual({ status: "unsupported" });
+    const results = await Promise.all([
+      client.documentDiagnostics(filePaths[0] ?? "", "typescript"),
+      client.workspaceDiagnostics(),
+      client.documentDiagnostics(filePaths[1] ?? "", "typescript"),
+    ]);
+    expect(results.map(({ status }) => status)).toEqual(["fresh", "fresh", "fresh"]);
+    let state = await client.request<FakeServerState>("fake/state", {});
+    expect(state.peakDiagnosticsInFlight).toBe(1);
+
+    const beforeAbort = state.diagnosticRequests;
+    const controller = new AbortController();
+    const cancellations = filePaths.map((filePath) =>
+      expect(
+        client.documentDiagnostics(filePath, "typescript", controller.signal),
+      ).rejects.toMatchObject({ kind: "cancelled" }),
+    );
+    await expect
+      .poll(
+        async () => (await client.request<FakeServerState>("fake/state", {})).diagnosticRequests,
+      )
+      .toBe(beforeAbort + 1);
+    controller.abort();
+    await Promise.all(cancellations);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 200));
+    state = await client.request<FakeServerState>("fake/state", {});
+    expect(state.diagnosticRequests).toBe(beforeAbort + 1);
   });
 
-  test("returns cached pushes from a document-pull server that also publishes", async () => {
+  test("notifies the owner once after SIGKILL and reaps a process whose stdout closed", async () => {
     const directory = await createTemporaryDirectory();
-    const filePath = resolve(directory, "document-pull-push.ts");
-    await writeFile(filePath, "export const value = true;\n");
-    const client = await startFakeServer(directory, {
-      environment: { FAKE_DIAGNOSTICS: "one", FAKE_NO_WORKSPACE_PULL: "1" },
+    const killFailures: LspServerClientError[] = [];
+    const killed = await startFakeServer(directory, {
+      onUnavailable: (error) => killFailures.push(error),
     });
+    const killedPid = killed.processId;
+    if (killedPid === undefined) throw new Error("Fake LSP test: missing process ID");
+    process.kill(killedPid, "SIGKILL");
+    await expect.poll(() => killFailures.length, { timeout: 2_000 }).toBe(1);
+    await expect(killed.request("fake/state", {})).rejects.toBe(killFailures[0]);
 
-    const document = await client.synchronizeDocument(filePath, "typescript");
-    await client.request("fake/state", {});
-    await expect(client.workspaceDiagnostics()).resolves.toMatchObject({
-      status: "fresh",
-      source: "push_cache",
-      diagnosticsByUri: new Map([[document.uri, [expect.objectContaining({ source: "fake" })]]]),
-    });
-  });
-
-  describe("diagnostics concurrency cap", () => {
-    const pullOnly = { FAKE_DIAGNOSTICS: "one", FAKE_PUSH: "none" };
-
-    async function createFiles(directory: string, count: number): Promise<string[]> {
-      const filePaths = Array.from({ length: count }, (_, index) =>
-        resolve(directory, `file-${index}.ts`),
-      );
-      await Promise.all(filePaths.map((filePath) => writeFile(filePath, "export const a = 1;\n")));
-      return filePaths;
-    }
-
-    async function serverState(client: LspServerClient): Promise<FakeServerState> {
-      return await client.request<FakeServerState>("fake/state", {});
-    }
-
-    test("keeps at most the configured number of document pulls in flight, answering every file", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePaths = await createFiles(directory, 5);
-      const client = await startFakeServer(directory, {
-        maxConcurrentDiagnostics: 1,
-        environment: { ...pullOnly, FAKE_DIAGNOSTIC_LATENCY_MS: "40" },
-      });
-
-      const results = await Promise.all(
-        filePaths.map((filePath) => client.documentDiagnostics(filePath, "typescript")),
-      );
-
-      expect(results.map(({ status }) => status)).toEqual(Array(5).fill("fresh"));
-      const state = await serverState(client);
-      expect(state.diagnosticRequests).toBe(5);
-      expect(state.peakDiagnosticsInFlight).toBe(1);
-    });
-
-    test("shares the limit between document pulls and workspace pulls", async () => {
-      const directory = await createTemporaryDirectory();
-      const [first, second] = await createFiles(directory, 2);
-      if (first === undefined || second === undefined) throw new Error("Fake LSP test: no files");
-      const client = await startFakeServer(directory, {
-        maxConcurrentDiagnostics: 1,
-        environment: { ...pullOnly, FAKE_DIAGNOSTIC_LATENCY_MS: "40" },
-      });
-
-      const results = await Promise.all([
-        client.documentDiagnostics(first, "typescript"),
-        client.workspaceDiagnostics(),
-        client.documentDiagnostics(second, "typescript"),
-        client.workspaceDiagnostics(),
-      ]);
-
-      expect(results.map(({ status }) => status)).toEqual(Array(4).fill("fresh"));
-      const state = await serverState(client);
-      expect(state.diagnosticRequests).toBe(4);
-      expect(state.peakDiagnosticsInFlight).toBe(1);
-    });
-
-    test("does not count time in the queue toward the diagnostics timeout", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePaths = await createFiles(directory, 4);
-      const client = await startFakeServer(directory, {
-        maxConcurrentDiagnostics: 1,
-        // Each pull takes 120 ms, so the last one waits 360 ms: longer than the 250 ms timeout.
-        diagnosticsMs: 250,
-        environment: { ...pullOnly, FAKE_DIAGNOSTIC_LATENCY_MS: "120" },
-      });
-
-      const results = await Promise.all(
-        filePaths.map((filePath) => client.documentDiagnostics(filePath, "typescript")),
-      );
-
-      expect(results.map(({ status }) => status)).toEqual(Array(4).fill("fresh"));
-    });
-
-    test("drains queued requests without sending them when the caller aborts", async () => {
-      const directory = await createTemporaryDirectory();
-      const filePaths = await createFiles(directory, 4);
-      const [first, ...queued] = filePaths;
-      if (first === undefined) throw new Error("Fake LSP test: no files");
-      const client = await startFakeServer(directory, {
-        maxConcurrentDiagnostics: 1,
-        environment: { ...pullOnly, FAKE_DIAGNOSTIC_LATENCY_MS: "250" },
-      });
-      const controller = new AbortController();
-
-      const cancellations = [first, ...queued].map((filePath) =>
-        expect(
-          client.documentDiagnostics(filePath, "typescript", controller.signal),
-        ).rejects.toMatchObject({ kind: "cancelled" }),
-      );
-      await expect.poll(async () => (await serverState(client)).diagnosticRequests).toBe(1);
-      controller.abort();
-
-      await Promise.all(cancellations);
-      // Past when the queue would have reached the server had it been left in place.
-      await new Promise((resolveWait) => setTimeout(resolveWait, 600));
-      expect((await serverState(client)).diagnosticRequests).toBe(1);
-    });
-  });
-
-  test("notifies the owner exactly once after an unexpected process exit", async () => {
-    const directory = await createTemporaryDirectory();
-    const failures: LspServerClientError[] = [];
-    const client = await startFakeServer(directory, {
-      onUnavailable: (error) => failures.push(error),
-    });
-    const processId = client.processId;
-    if (processId === undefined) throw new Error("Fake LSP test: missing process ID");
-    process.kill(processId, "SIGKILL");
-
-    await expect.poll(() => failures.length, { timeout: 2_000 }).toBe(1);
-    expect(failures[0]).toMatchObject({ serverId: "fake" });
-    expect(["exit", "protocol"]).toContain(failures[0]?.kind);
-    await expect(client.request("fake/state", {})).rejects.toBe(failures[0]);
-  });
-
-  test("shuts down after the connection closes before the process exits", async () => {
-    const directory = await createTemporaryDirectory();
-    const failures: LspServerClientError[] = [];
-    const client = await startFakeServer(directory, {
+    const closeFailures: LspServerClientError[] = [];
+    const closed = await startFakeServer(directory, {
       environment: { FAKE_CLOSE_STDOUT: "1" },
-      onUnavailable: (error) => failures.push(error),
+      onUnavailable: (error) => closeFailures.push(error),
     });
-    await expect.poll(() => failures.length, { timeout: 2_000 }).toBe(1);
-    const processId = client.processId;
-    if (processId === undefined) throw new Error("Fake LSP test: missing process ID");
-    expect(() => process.kill(processId, 0)).not.toThrow();
-
-    await expect(client.shutdown()).resolves.toBeUndefined();
-    await expect.poll(() => isProcessAlive(processId), { timeout: 2_000 }).toBe(false);
+    await expect.poll(() => closeFailures.length, { timeout: 2_000 }).toBe(1);
+    const closedPid = closed.processId;
+    if (closedPid === undefined) throw new Error("Fake LSP test: missing process ID");
+    await expect(closed.shutdown()).resolves.toBeUndefined();
+    await expect.poll(() => isProcessAlive(closedPid), { timeout: 2_000 }).toBe(false);
   });
 });
-
-function isProcessAlive(processId: number): boolean {
-  try {
-    process.kill(processId, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}

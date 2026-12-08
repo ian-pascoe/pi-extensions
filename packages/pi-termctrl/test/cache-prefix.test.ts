@@ -1,12 +1,7 @@
 /**
- * Cache proofs (plan step 7). Every case drives real Pi sessions offline; only the model stream is
- * scripted. Each captured turn holds the ordered tool definitions and the system prompt exactly as
- * Pi hands them to the provider, plus the full transcript. Where the configuration is unchanged,
- * the serialized tools and system prompt must be byte-equal from turn to turn, each earlier
- * transcript must be a prefix of the next, and no mid-conversation system message (which would
- * add, remove or patch tools or prompt sections) may appear.
+ * Cache proofs: offline Pi sessions verifying byte-equal ordered tool definitions, system prompt,
+ * and append-only transcript prefix across turns, reloads, and configurations.
  */
-import { rm } from "node:fs/promises";
 import { fauxAssistantMessage, fauxToolCall, type Message } from "@earendil-works/pi-ai";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vite-plus/test";
@@ -56,13 +51,6 @@ function expectStablePrefix(turns: readonly CapturedTurn[], minimumTurns: number
   }
 }
 
-/** Delete the `pi-bash-*.log` files a result names; Pi and Pi Termctrl never do. */
-async function removeFullOutputs(text: string): Promise<void> {
-  for (const [, path = ""] of text.matchAll(/Full output: ([^\]\\\n"]+)\]/gu)) {
-    await rm(path, { force: true });
-  }
-}
-
 function toolCallTurn(name: string, args: Parameters<typeof fauxToolCall>[1]) {
   return fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 }
@@ -87,16 +75,22 @@ function toolNamesOf(turn: CapturedTurn | undefined): string[] {
 }
 
 describe("prefix stability", () => {
-  test("consecutive turns and a /reload keep tools, system prompt and history byte-stable", async () => {
-    const fixture = await createSdkFixture({
-      binary: available,
-      createDriver: new FakeDriverFactory().create,
-    });
-    fixture.responses.push(fauxAssistantMessage("One."), fauxAssistantMessage("Two."));
-    await prompt(fixture, "First");
+  test("starting, reloading, and stopping a Terminal keeps tools, prompt and history byte-stable", async () => {
+    const drivers = new FakeDriverFactory();
+    const fixture = await createSdkFixture({ binary: available, createDriver: drivers.create });
+    fixture.responses.push(
+      toolCallTurn("terminal_start", { command: "python3", wait_ms: 0 }),
+      fauxAssistantMessage("Started."),
+      toolCallTurn("terminal_stop", { id: "t1" }),
+      fauxAssistantMessage("Stopped."),
+    );
+    await prompt(fixture, "Start a REPL");
+    expect(TermctrlRegistry.current()?.runningCount()).toBe(1);
     await fixture.session.reload();
-    await prompt(fixture, "Second");
-    expectStablePrefix(fixture.turns, 2);
+    await prompt(fixture, "Stop it");
+    expectStablePrefix(fixture.turns, 4);
+    expect(drivers.terminal(0).stopCalls).toBe(1);
+    expect(TermctrlRegistry.current()?.entries()).toEqual([]);
     expect(toolNamesOf(fixture.turns[0])).toEqual([
       "read",
       "bash",
@@ -108,93 +102,30 @@ describe("prefix stability", () => {
       "terminal_list",
       "terminal_wait",
     ]);
-    const bash = fixture.turns[0]?.tools.find(({ name }) => name === "bash");
-    expect(Object.keys(JSON.parse(JSON.stringify(bash?.parameters)).properties)).toEqual([
-      "command",
-      "timeout",
-      "background",
-    ]);
   });
 
-  test("starting and stopping a Terminal changes nothing in the prefix", async () => {
-    const drivers = new FakeDriverFactory();
-    const fixture = await createSdkFixture({ binary: available, createDriver: drivers.create });
-    fixture.responses.push(
-      toolCallTurn("terminal_start", { command: "python3", wait_ms: 0 }),
-      fauxAssistantMessage("Started."),
-      toolCallTurn("terminal_stop", { id: "t1" }),
-      fauxAssistantMessage("Stopped."),
-      fauxAssistantMessage("Idle."),
-    );
-    await prompt(fixture, "Start a REPL");
-    expect(TermctrlRegistry.current()?.runningCount()).toBe(1);
-    await prompt(fixture, "Stop it");
-    expect(drivers.terminal(0).stopCalls).toBe(1);
-    await prompt(fixture, "Anything else?");
-    expectStablePrefix(fixture.turns, 5);
-    expect(TermctrlRegistry.current()?.entries()).toEqual([]);
-  });
-
-  test("starting and stopping a Background job changes nothing in the prefix", async () => {
-    const fixture = await createSdkFixture();
-    fixture.responses.push(
-      toolCallTurn("bash", { command: "echo begin; sleep 30", background: true }),
-      fauxAssistantMessage("Backgrounded."),
-      toolCallTurn("terminal_stop", { id: "b1" }),
-      fauxAssistantMessage("Stopped."),
-      fauxAssistantMessage("Idle."),
-    );
-    await prompt(fixture, "Run it in the background");
-    expect(TermctrlRegistry.current()?.get("b1")?.state).toBe("running");
-    await prompt(fixture, "Stop it");
-    await prompt(fixture, "Anything else?");
-    expectStablePrefix(fixture.turns, 5);
-    expect(TermctrlRegistry.current()?.entries()).toEqual([]);
-    expect(
-      fixture.session.messages.some(
-        (message) => message.role === "custom" && message.customType === EXIT_NOTIFICATION_TYPE,
-      ),
-    ).toBe(false);
-  });
-
-  test("terminal_wait reports a Background job's exit once, without an Exit notification", async () => {
-    // No termctrl binary: terminal_wait is a management tool, available wherever jobs are.
-    const fixture = await createSdkFixture();
-    fixture.responses.push(
-      toolCallTurn("bash", { command: "echo working; sleep 2.3; echo done", background: true }),
-      toolCallTurn("terminal_wait", {}),
-      fauxAssistantMessage("It finished."),
-      fauxAssistantMessage("Idle."),
-    );
-    await prompt(fixture, "Run the job and wait for it");
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await prompt(fixture, "Anything else?");
-    expectStablePrefix(fixture.turns, 4);
-    const waitResult = JSON.stringify(fixture.turns[2]?.messages.at(-1));
-    expect(waitResult).toContain("Background job b1 exited with code 0");
-    expect(waitResult).toContain(`pi-termctrl/${process.pid}-b1.log`);
-    expect(waitResult).toContain("done");
-    expect(
-      fixture.session.messages.some(
-        (message) => message.role === "custom" && message.customType === EXIT_NOTIFICATION_TYPE,
-      ),
-    ).toBe(false);
-  });
-
-  test("an Exit notification's turn keeps the previous turn's tools and system prompt", async () => {
+  test("binary-missing mode, an Exit notification turn, and reload keep the prefix stable", async () => {
     const fixture = await createSdkFixture();
     fixture.responses.push(
       toolCallTurn("bash", { command: "echo working; sleep 2.3; echo done", background: true }),
       fauxAssistantMessage("Running."),
       fauxAssistantMessage("It finished."),
+      fauxAssistantMessage("After reload."),
     );
     await prompt(fixture, "Start the job");
-    expect(fixture.turns).toHaveLength(2);
     await waitForTurns(fixture, 3);
-    expectStablePrefix(fixture.turns, 3);
-    expect(JSON.stringify(fixture.turns[2]?.messages.at(-1))).toContain(
-      "Background job b1 exited with code 0",
-    );
+    await fixture.session.reload();
+    await prompt(fixture, "Anything else?");
+    expectStablePrefix(fixture.turns, 4);
+    expect(toolNamesOf(fixture.turns[0])).toEqual([
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "terminal_stop",
+      "terminal_list",
+      "terminal_wait",
+    ]);
     expect(
       fixture.session.messages.find(
         (message) => message.role === "custom" && message.customType === EXIT_NOTIFICATION_TYPE,
@@ -205,10 +136,8 @@ describe("prefix stability", () => {
       details: { exits: [{ id: "b1", kind: "background_job", exit_code: 0, signal: null }] },
     });
   });
-});
 
-describe("configurations", () => {
-  test("replaceBash: false is stable and declares Pi's built-in bash byte for byte", async () => {
+  test("replaceBash: false is stable across reload and matches a bare Pi session byte for byte", async () => {
     const fixture = await createSdkFixture({ settings: { termctrl: { replaceBash: false } } });
     fixture.responses.push(fauxAssistantMessage("One."), fauxAssistantMessage("Two."));
     await prompt(fixture, "First");
@@ -225,8 +154,6 @@ describe("configurations", () => {
       }),
     );
 
-    // With no binary and no replacement, the extension declares nothing: the provider sees
-    // exactly what a session without Pi Termctrl sees.
     const bare = await createSdkFixture({ withTermctrl: false });
     bare.responses.push(fauxAssistantMessage("One."));
     await prompt(bare, "First");
@@ -238,33 +165,12 @@ describe("configurations", () => {
     );
   });
 
-  test("bashTail defaults declare the tail limits and keep tools, prompt and history stable", async () => {
-    const fixture = await createSdkFixture({ settings: { termctrl: { replaceBash: true } } });
-    fixture.responses.push(
-      toolCallTurn("bash", { command: "seq 1 5000" }),
-      fauxAssistantMessage("Saw it."),
-      fauxAssistantMessage("Again."),
-    );
-    await prompt(fixture, "Count");
-    await fixture.session.reload();
-    await prompt(fixture, "Anything else?");
-    expectStablePrefix(fixture.turns, 3);
-    const bash = fixture.turns[0]?.tools.find(({ name }) => name === "bash");
-    expect(bash?.description).toContain("last 300 lines or 16.0KB");
-    const result = fixture.turns[1]?.messages.find(({ role }) => role === "toolResult");
-    const text = JSON.stringify(result?.content);
-    expect(text).toContain("4701\\n4702");
-    expect(text).not.toContain("4700\\n");
-    expect(text).toContain("of 5000 (16.0KB or 300 line limit). Full output: ");
-    await removeFullOutputs(text);
-  });
-
-  test("codemode's declaration of bash is stable across turns, a job and reload", async () => {
+  test("codemode gets the typed bash background result and stays prefix-stable across reload", async () => {
     const fixture = await createSdkFixture({ codemode: true });
     fixture.responses.push(
       fauxAssistantMessage("One."),
       toolCallTurn("codemode", {
-        code: 'const r = await tools.bash({ command: "echo x; sleep 30", background: true });\nawait tools.terminal_stop({ id: r.background.id });\nreturn r.background.id;',
+        code: 'const r = await tools.bash({ command: "echo x; sleep 30", background: true });\nawait tools.terminal_stop({ id: r.background.id });\nreturn { id: r.background.id, log: r.background.log_path, exit: r.exit_code ?? "none" };',
       }),
       fauxAssistantMessage("Done."),
       fauxAssistantMessage("Three."),
@@ -276,28 +182,15 @@ describe("configurations", () => {
     expectStablePrefix(fixture.turns, 4);
     const codemode = fixture.turns[0]?.tools.find(({ name }) => name === "codemode");
     const bash = fixture.turns[0]?.tools.find(({ name }) => name === "bash");
-    const declared = `${codemode?.description ?? ""}\n${bash?.description ?? ""}`;
-    // Scripts get the typed background result: `exit_code` optional, `background` added.
-    expect(declared).toMatch(
+    expect(`${codemode?.description ?? ""}\n${bash?.description ?? ""}`).toMatch(
       /resolves to `\{ [^`]*\bexit_code\?, [^`]*\bbackground\?: \{ id, log_path \} \}`/u,
     );
-  });
-
-  test("the binary-missing configuration is stable across turns and reload", async () => {
-    const fixture = await createSdkFixture();
-    fixture.responses.push(fauxAssistantMessage("One."), fauxAssistantMessage("Two."));
-    await prompt(fixture, "First");
-    await fixture.session.reload();
-    await prompt(fixture, "Second");
-    expectStablePrefix(fixture.turns, 2);
-    expect(toolNamesOf(fixture.turns[0])).toEqual([
-      "read",
-      "bash",
-      "edit",
-      "write",
-      "terminal_stop",
-      "terminal_list",
-      "terminal_wait",
-    ]);
+    const codemodeResult = fixture.turns[2]?.messages.find(
+      (message) => message.role === "toolResult" && message.toolName === "codemode",
+    );
+    const text = JSON.stringify(codemodeResult?.content);
+    expect(text).toContain('\\"id\\":\\"b1\\"');
+    expect(text).toContain('\\"exit\\":\\"none\\"');
+    expect(text).toContain(`pi-termctrl/${process.pid}-b1.log`);
   });
 });

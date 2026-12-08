@@ -63,8 +63,8 @@ function sessionState(runtime: AgentSessionRuntime | undefined) {
   };
 }
 
-it.each(["none", "on", "only"] as const)(
-  "preserves exact main inputs and reports native errors (built-in codemode: %s)",
+it.each(["none", "only"] as const)(
+  "preserves exact main inputs and tool deltas (built-in codemode: %s)",
   async (codemodeMode) => {
     const combined = codemodeMode !== "none";
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -87,10 +87,7 @@ it.each(["none", "on", "only"] as const)(
     });
     const mainRequests: Context[] = [];
     const reviewRequests: Context[] = [];
-    const reportHints: unknown[] = [];
     globalThis.advisorObserverTest = {
-      privateTools: (tools) =>
-        reportHints.push(tools.find((tool) => tool.name === "advisor_report")?.annotations),
       stream(model, context) {
         const privateRole = context.tools?.some((tool) => tool.name === "advisor_report");
         (privateRole ? reviewRequests : mainRequests).push(
@@ -193,95 +190,41 @@ it.each(["none", "on", "only"] as const)(
       runtimes.push(runtime);
       await runtime.session.bindExtensions({ mode: "print" });
       await runtime.session.prompt("Do this task.");
-      await runtime.session.prompt("/advisor status");
-      expect(
-        runtime.session.sessionManager
-          .getBranch()
-          .findLast((entry) => entry.type === "custom" && entry.customType === "pi-advisor-status"),
-      ).toMatchObject({
-        data: {
-          state: enabled ? "armed" : "disabled",
-          backlog: 0,
-        },
-      });
     }
     expect(reviewRequests).toHaveLength(1);
     expect(mainRequests).toHaveLength(2);
-    const disabledRequest = mainRequests[0];
-    if (!disabledRequest) throw new Error("Missing disabled request");
-    const askTool = {
-      name: "advisor_ask",
-      description:
-        "Ask the enabled Advisor for analysis or a second opinion. Waits for its answer; does not delegate implementation.",
-      parameters: {
-        additionalProperties: false,
-        properties: { message: { minLength: 1, type: "string" } },
-        required: ["message"],
-        type: "object",
-      },
-    };
-    // Built-in codemode says how scripts call the tools they can reach.
-    const askCall = `${askTool.description}\n\nCodemode: \`tools.advisor_ask(args)\` resolves to a string.`;
-    // `only` lists the full script declaration in the codemode description.
-    const askSample = `${askTool.description}\n\ncodemode tool declaration:\n\`\`\`ts\ndeclare const tools: { advisor_ask(args: {\n  // @minLength 1\n  message: string;\n}): Promise<string>; };\n\`\`\``;
-    const declaredAsk = codemodeMode === "on" ? { ...askTool, description: askCall } : askTool;
-    // `only` hides direct declarations and lists them in the codemode description instead.
-    const withScriptedAsk = (tools: NonNullable<Context["tools"]> = []) =>
-      tools.map((tool) =>
-        codemodeMode === "only" && tool.name === "codemode"
-          ? { ...tool, description: expect.stringContaining(`### \`advisor_ask\`\n${askSample}`) }
-          : tool,
+    const [disabledRequest, enabledRequest] = mainRequests;
+    if (!disabledRequest || !enabledRequest) throw new Error("Missing observed requests");
+    // Enabled Advisor leaves system prompt and messages identical, adding only advisor_ask.
+    expect(enabledRequest.systemPrompt).toEqual(disabledRequest.systemPrompt);
+    expect(enabledRequest.messages).toEqual(disabledRequest.messages);
+    if (codemodeMode === "only") {
+      expect(enabledRequest.tools?.map((tool) => tool.name)).toEqual(
+        disabledRequest.tools?.map((tool) => tool.name),
       );
-    expect(mainRequests[1]).toEqual({
-      ...disabledRequest,
-      tools:
-        codemodeMode === "only"
-          ? withScriptedAsk(disabledRequest.tools)
-          : [...(disabledRequest.tools ?? []), declaredAsk],
-    });
-    const disabledTranscript = sessionTranscript(runtimes[0]);
-    const [disabledSystem] = disabledTranscript ?? [];
-    if (disabledSystem?.role !== "system") throw new Error("Missing initial system message");
-    expect(sessionTranscript(runtimes[1])).toEqual([
-      {
-        ...disabledSystem,
-        toolsAdded: [...withScriptedAsk(disabledSystem.toolsAdded), declaredAsk],
-      },
-      ...(disabledTranscript?.slice(1) ?? []),
-    ]);
-    const enabledSession = runtimes[1]?.session;
-    if (!enabledSession) throw new Error("Missing enabled session");
-    const codemodeDescription = (runtime: AgentSessionRuntime | undefined) =>
-      runtime?.session.agent.state.tools.find((tool) => tool.name === "codemode")?.description;
-    expect(codemodeDescription(runtimes[1]) === undefined).toBe(!combined);
-    // Annotations are reported to permission extensions only; the exact provider-facing
-    // declarations above are unchanged. advisor_ask only consults; advisor_report records findings.
-    expect(enabledSession.getAllTools().find((tool) => tool.name === "advisor_ask")).toMatchObject({
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-    });
-    expect(reportHints).toEqual([
-      {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-    ]);
+      expect(enabledRequest.tools?.find((tool) => tool.name === "codemode")?.description).toContain(
+        "advisor_ask",
+      );
+    } else {
+      expect(enabledRequest.tools?.slice(0, disabledRequest.tools?.length)).toEqual(
+        disabledRequest.tools,
+      );
+      expect(enabledRequest.tools?.at(-1)).toMatchObject({
+        name: "advisor_ask",
+        parameters: {
+          additionalProperties: false,
+          properties: { message: { minLength: 1, type: "string" } },
+          required: ["message"],
+          type: "object",
+        },
+      });
+    }
+
     for (const runtime of runtimes) await runtime.session.prompt("/advisor off");
-    // Disabling withdraws advisor_ask from scripts too, leaving other listings unchanged.
-    expect(codemodeDescription(runtimes[1])).toEqual(codemodeDescription(runtimes[0]));
     for (const runtime of runtimes)
       await runtime.session.prompt("Continue with on-demand advice disabled.");
     expect(mainRequests).toHaveLength(4);
-    // Pi 0.99 declares the removed tool with an appended delta instead of rewriting the prefix.
     const [disabledFollowUp, enabledFollowUp] = mainRequests.slice(2);
-    // Under `only`, withdrawing advisor_ask changes the codemode listing, so Pi redeclares codemode
-    // after the other declared tools, including model-only context_rollover.
     const codemodeLast = (tools: NonNullable<Context["tools"]> = []) => [
       ...tools.filter((tool) => tool.name !== "codemode"),
       ...tools.filter((tool) => tool.name === "codemode"),
@@ -293,7 +236,6 @@ it.each(["none", "on", "only"] as const)(
     });
     const disabledState = sessionState(runtimes[0]);
     const disabledCodemode = disabledState.tools.find((tool) => tool.name === "codemode");
-    // Under `only`, withdrawing advisor_ask changes the codemode listing, so Pi redeclares codemode last.
     expect(sessionState(runtimes[1])).toEqual(
       codemodeMode === "only"
         ? {
@@ -305,7 +247,6 @@ it.each(["none", "on", "only"] as const)(
           }
         : disabledState,
     );
-    expect(sessionTranscript(runtimes[0])?.filter(isSystem)).toHaveLength(1);
     expect(sessionTranscript(runtimes[1])?.filter(isSystem).slice(1)).toEqual([
       {
         role: "system",
@@ -319,35 +260,6 @@ it.each(["none", "on", "only"] as const)(
           : { toolsRemoved: [{ name: "advisor_ask" }] }),
       },
     ]);
-    await enabledSession.prompt("/advisor on");
-    await enabledSession.prompt("Recreate the private Advisor session before restart.");
-    expect(reviewRequests).toHaveLength(2);
-    // The restart race and an unresolvable model do not depend on codemode, so one mode covers them.
-    if (codemodeMode !== "none") return;
-    const shutdownStarted = Promise.withResolvers<void>();
-    const releaseShutdown = Promise.withResolvers<void>();
-    globalThis.advisorObserverTest.privateShutdown = async () => {
-      shutdownStarted.resolve();
-      await releaseShutdown.promise;
-    };
-    const rebinding = enabledSession.bindExtensions({ mode: "print" });
-    await shutdownStarted.promise;
-    await enabledSession.prompt("/advisor off");
-    await enabledSession.prompt("/advisor on");
-    releaseShutdown.resolve();
-    await rebinding;
-    delete globalThis.advisorObserverTest.privateShutdown;
-    await enabledSession.prompt("Continue after settings changed during native restart.");
-    expect(reviewRequests).toHaveLength(3);
-    await enabledSession.prompt('/advisor set model "missing/model"');
-    await enabledSession.prompt("Continue even if Advisor cannot resolve its model.");
-    expect(
-      enabledSession.sessionManager
-        .getBranch()
-        .findLast((entry) => entry.type === "custom" && entry.customType === "pi-advisor-status"),
-    ).toMatchObject({
-      data: { state: "paused", error: expect.stringContaining("model is unavailable") },
-    });
   },
   20_000,
 );

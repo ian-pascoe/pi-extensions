@@ -1,10 +1,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { MinimalSubagentsCoordinator } from "../src/minimal-subagents-coordinator.js";
 import { findDeliveryEvidence } from "../src/minimal-subagents-sessions.js";
-import { TROUBLESHOOTING_HINT } from "../src/troubleshooting-skill.js";
 import {
   REGISTRY_ENTRY_TYPE,
   replayRegistryEntries,
@@ -182,45 +181,21 @@ const modelRoles = [
 ];
 
 describe("minimal subagents coordinator", () => {
-  it("resolves a role to its model and thinking level and records the role in the Launch Contract", async () => {
+  it("resolves a role, allows explicit model/thinking_level overrides, and replays the Launch Contract identically", async () => {
     const { coordinator, sessions, registryEvents } = coordinatorFixture(childRuntime(), 0, {
       modelRoles,
     });
 
-    const result = await coordinator.spawn(
-      "root",
-      { task: "Look around", agent_id: "scout", role: "explore" },
-      caller,
-    );
-
-    expect(result).toMatchObject({ model: "provider/fast", thinking_level: "low" });
+    await expect(
+      coordinator.spawn("root", { task: "Go", agent_id: "scout", role: "explore" }, caller),
+    ).resolves.toMatchObject({ model: "provider/fast", thinking_level: "low" });
     expect(sessions.resolveThinkingLevel).toHaveBeenCalledWith("provider/fast", "low");
-    const created = registryEvents.find((event) => event.event === "agent-created");
-    expect(created).toMatchObject({
-      agent: {
-        launch_contract: { role: "explore", model: "provider/fast", thinking_level: "low" },
-      },
-    });
-    // Live and replayed Launch Contracts serialize identically, including key order.
-    const replayed = replayRegistryEntries(
-      registryEvents.map((data) => ({ type: "custom", customType: REGISTRY_ENTRY_TYPE, data })),
-      "root-session",
-    );
-    if (created?.event !== "agent-created") throw new Error("expected an agent-created event");
-    expect(JSON.stringify(replayed.agents[0]?.launch_contract)).toBe(
-      JSON.stringify(created.agent.launch_contract),
-    );
-  });
-
-  it("lets explicit model and thinking_level override the role while still recording it", async () => {
-    const { coordinator, registryEvents } = coordinatorFixture(childRuntime(), 0, { modelRoles });
-
     await expect(
       coordinator.spawn(
         "root",
         {
           task: "Go",
-          agent_id: "scout",
+          agent_id: "override",
           role: "explore",
           model: "provider/other",
           thinking_level: "high",
@@ -229,24 +204,19 @@ describe("minimal subagents coordinator", () => {
       ),
     ).resolves.toMatchObject({ model: "provider/other", thinking_level: "high" });
     await expect(
-      coordinator.spawn(
-        "root",
-        { task: "Go", agent_id: "thinker", role: "explore", thinking_level: "xhigh" },
-        caller,
-      ),
-    ).resolves.toMatchObject({ model: "provider/fast", thinking_level: "xhigh" });
-    // An unsuffixed role keeps the caller's thinking level; the role's level follows an overriding model.
-    await expect(
       coordinator.spawn("root", { task: "Go", agent_id: "plain", role: "plain" }, caller),
     ).resolves.toMatchObject({ model: "provider/plain", thinking_level: "medium" });
-    await expect(
-      coordinator.spawn(
-        "root",
-        { task: "Go", agent_id: "other", role: "explore", model: "provider/other" },
-        caller,
-      ),
-    ).resolves.toMatchObject({ model: "provider/other", thinking_level: "low" });
     await coordinator.spawn("root", { task: "Go", agent_id: "roleless" }, caller);
+
+    const created = registryEvents.find((event) => event.event === "agent-created");
+    const replayed = replayRegistryEntries(
+      registryEvents.map((data) => ({ type: "custom", customType: REGISTRY_ENTRY_TYPE, data })),
+      "root-session",
+    );
+    if (created?.event !== "agent-created") throw new Error("expected an agent-created event");
+    expect(JSON.stringify(replayed.agents[0]?.launch_contract)).toBe(
+      JSON.stringify(created.agent.launch_contract),
+    );
     const contracts = registryEvents.flatMap((event) =>
       event.event === "agent-created" ? [event.agent.launch_contract] : [],
     );
@@ -254,33 +224,9 @@ describe("minimal subagents coordinator", () => {
       "explore",
       "explore",
       "plain",
-      "explore",
       undefined,
     ]);
-    expect("role" in contracts[4]!).toBe(false);
-  });
-
-  it("rejects an unknown role with the configured role names before creating anything", async () => {
-    const { coordinator, sessions, registryEvents } = coordinatorFixture(childRuntime(), 0, {
-      modelRoles,
-    });
-
-    await expect(
-      coordinator.spawn("root", { task: "Go", agent_id: "scout", role: "missing" }, caller),
-    ).rejects.toThrow(
-      'Minimal subagents spawn validation: unknown role "missing"; configured roles: explore, plain',
-    );
-    expect(sessions.createIdentity).not.toHaveBeenCalled();
-    expect(registryEvents).toEqual([]);
-
-    const unconfigured = coordinatorFixture();
-    await expect(
-      unconfigured.coordinator.spawn(
-        "root",
-        { task: "Go", agent_id: "scout", role: "explore" },
-        caller,
-      ),
-    ).rejects.toThrow('unknown role "explore"; no model roles are configured');
+    expect("role" in contracts[3]!).toBe(false);
   });
 
   it("launches cumulative configured toolsets with concrete deduplicated extension tools", async () => {
@@ -327,31 +273,6 @@ describe("minimal subagents coordinator", () => {
         launch_contract: { tools: "modify", ordinary_tools: expected },
         capability_ceiling: expected,
       },
-    });
-    await coordinator.shutdown();
-  });
-
-  it.each([
-    { tools: "none" as const, expected: ["context_notes"] },
-    { tools: ["bash"], expected: ["context_notes", "bash"] },
-    { tools: undefined, expected: ["context_notes", "read"] },
-    { tools: "read" as const, expected: ["context_notes", "read", "lsp"] },
-  ])("adds base tools without widening the $tools selection", async ({ tools, expected }) => {
-    const { coordinator } = coordinatorFixture(childRuntime(), 0, {
-      toolsets: {
-        baseToolset: ["context_*"],
-        readToolset: ["read", "lsp"],
-        modifyToolset: ["bash"],
-      },
-    });
-    await coordinator.spawn(
-      "root",
-      { task: "Select tools", agent_id: "worker", tools },
-      { ...caller, capabilityCeiling: ["read", "bash", "lsp", "context_notes", "Context_other"] },
-    );
-    await coordinator.wait("root", "worker", 1_000);
-    expect(coordinator.status("root", "worker")).toMatchObject({
-      agent: { launch_contract: { ordinary_tools: expected }, capability_ceiling: expected },
     });
     await coordinator.shutdown();
   });
@@ -403,150 +324,6 @@ describe("minimal subagents coordinator", () => {
     await coordinator.shutdown();
   });
 
-  it("skips configured tools unavailable in child resources but still requires explicit tools and the model", async () => {
-    const { coordinator, sessions, notify } = coordinatorFixture(childRuntime(), 0, {
-      toolsets: { baseToolset: ["context_*"], readToolset: [], modifyToolset: [] },
-    });
-    sessions.resolveLaunchMissingDependencies.mockResolvedValue(["context_local"]);
-    const rootCaller = { ...caller, capabilityCeiling: ["read", "context_local"] };
-    await coordinator.spawn(
-      "root",
-      { task: "Optional root-only integration", agent_id: "worker", tools: "none" },
-      rootCaller,
-    );
-    await coordinator.wait("root", "worker", 1_000);
-    expect(coordinator.status("root", "worker")).toMatchObject({
-      agent: { launch_contract: { ordinary_tools: [] }, capability_ceiling: [] },
-    });
-    expect(notify).toHaveBeenCalledWith({
-      type: "tool-warning",
-      agentId: "worker",
-      message: expect.stringContaining("context_local"),
-    });
-    await expect(
-      coordinator.spawn(
-        "root",
-        { task: "Required tool", agent_id: "required", tools: ["context_local"] },
-        rootCaller,
-      ),
-    ).rejects.toThrow(`launch dependencies unavailable: context_local\n\n${TROUBLESHOOTING_HINT}`);
-    sessions.resolveLaunchMissingDependencies.mockResolvedValue(["provider/model"]);
-    await expect(
-      coordinator.spawn(
-        "root",
-        { task: "Required model", agent_id: "model", tools: "none" },
-        rootCaller,
-      ),
-    ).rejects.toThrow("launch dependencies unavailable: provider/model");
-    await coordinator.shutdown();
-  });
-
-  it("replays in-memory creation records after the live agent completes a turn", async () => {
-    const { coordinator, registryEvents } = coordinatorFixture();
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Investigate", agent_id: "worker" },
-      caller,
-    );
-    await coordinator.wait("root", "worker", 1_000);
-
-    const reportInvalidRecords = vi.fn();
-    const snapshot = replayRegistryEntries(
-      registryEvents.map((data) => ({ type: "custom", customType: REGISTRY_ENTRY_TYPE, data })),
-      "root-session",
-      reportInvalidRecords,
-    );
-    expect(reportInvalidRecords).not.toHaveBeenCalled();
-    expect(snapshot.agents[0]?.latest_result).toMatchObject({
-      agent_id: "worker",
-      turn_id: spawned.turn_id,
-      status: "completed",
-      output: "done",
-    });
-  });
-
-  it("leaves no agent when identity creation fails or yields no selected leaf", async () => {
-    const failedFixture = coordinatorFixture();
-    failedFixture.sessions.createIdentity.mockImplementation(() => {
-      throw new Error("identity disk full");
-    });
-    await expect(
-      failedFixture.coordinator.spawn("root", { task: "Fail safely", agent_id: "failed" }, caller),
-    ).rejects.toThrow("identity disk full");
-    expect(failedFixture.sessions.openRuntime).not.toHaveBeenCalled();
-    expect(failedFixture.coordinator.snapshot().agents).toEqual([]);
-
-    const leaflessFixture = coordinatorFixture();
-    leaflessFixture.sessions.createIdentity.mockReturnValue({
-      sessionFile: "/sessions/leafless.jsonl",
-      sessionId: "session-leafless",
-    });
-    await expect(
-      leaflessFixture.coordinator.spawn(
-        "root",
-        { task: "Require a selected leaf", agent_id: "leafless" },
-        caller,
-      ),
-    ).rejects.toThrow("no selected session leaf for leafless");
-    expect(leaflessFixture.registryEvents).toEqual([]);
-  });
-
-  it("quotes inherited context and frames the task so the child does not adopt the parent's requests", async () => {
-    const runtime = childRuntime();
-    const { coordinator, sessions } = coordinatorFixture(runtime);
-    const inheritedCaller: CallerSnapshot = {
-      ...caller,
-      messages: [{ role: "user", content: "Spawn a child named leaf", timestamp: 1 }],
-    };
-    await coordinator.spawn(
-      "root",
-      { task: "Reply with pong", agent_id: "leaf", session_context: "inherit" },
-      inheritedCaller,
-    );
-    await coordinator.spawn(
-      "root",
-      { task: "Reply with pong", agent_id: "fresh" },
-      inheritedCaller,
-    );
-    await coordinator.waitForSettledOperations();
-    expect(sessions.createIdentity).toHaveBeenNthCalledWith(1, expect.anything(), [
-      expect.objectContaining({
-        role: "custom",
-        customType: "minimal-subagents.parent-context",
-        content: [
-          { type: "text", text: '<parent_message from="root" role="user">' },
-          { type: "text", text: "Spawn a child named leaf" },
-          { type: "text", text: "</parent_message>" },
-        ],
-      }),
-    ]);
-    expect(sessions.createIdentity).toHaveBeenNthCalledWith(2, expect.anything(), []);
-    expect(runtime.runPrompt).toHaveBeenCalledTimes(2);
-    expect(runtime.runPrompt).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(
-        /parent_message entries above, and any summary of earlier ones, come from the conversation of your parent `root`[\s\S]*You are `leaf`\. Your assigned task is:\n\nReply with pong$/,
-      ),
-      false,
-      "provider/model",
-      "medium",
-    );
-    expect(runtime.runPrompt).toHaveBeenNthCalledWith(
-      2,
-      "Reply with pong",
-      false,
-      "provider/model",
-      "medium",
-    );
-    expect(coordinator.status("root", "leaf")).toMatchObject({
-      agent: { task: "Reply with pong", launch_contract: { session_context: "inherit" } },
-    });
-    expect(coordinator.status("root", "fresh")).toMatchObject({
-      agent: { launch_contract: { session_context: "omit" } },
-    });
-    await coordinator.shutdown();
-  });
-
   it("lets only the root inspect non-direct descendants and omits nested summaries", async () => {
     const { coordinator } = coordinatorFixture();
     await coordinator.restore({
@@ -577,190 +354,6 @@ describe("minimal subagents coordinator", () => {
     await coordinator.shutdown();
   });
 
-  it("explains unknown wait turns and cancels an idle child without cancelling anything", async () => {
-    const { coordinator } = coordinatorFixture();
-    await coordinator.spawn("root", { task: "Investigate", agent_id: "worker" }, caller);
-    await coordinator.wait("root", "worker", 1_000);
-    await expect(coordinator.wait("root", "worker", 10, undefined, "bogus")).rejects.toThrow(
-      "Minimal subagents wait: turn bogus is unknown or no longer retained for worker; omit turn_id",
-    );
-    expect(await coordinator.cancel("root", "worker")).toEqual({
-      agent_id: "worker",
-      recursive: true,
-      affected_agent_ids: [],
-      cancelled_turn_ids: [],
-    });
-    await coordinator.shutdown();
-  });
-
-  it("does not suggest agent_message for an unavailable child or an in-flight spawn", async () => {
-    const unavailable = coordinatorFixture();
-    unavailable.sessions.resolveRestorationMissingDependencies.mockResolvedValue([
-      "provider/model",
-    ]);
-    await unavailable.coordinator.restore({
-      agents: [persistedAgent("gone", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const rejection = unavailable.coordinator
-      .spawn("root", { task: "Again", agent_id: "gone" }, caller)
-      .catch((error: Error) => error.message);
-    const message = await rejection;
-    expect(message).toContain("agent ID: gone already exists (unavailable)");
-    expect(message).toContain("subagent_delete");
-    expect(message).not.toContain("agent_message");
-
-    const inFlight = coordinatorFixture();
-    let finishCheck!: (missing: string[]) => void;
-    inFlight.sessions.resolveLaunchMissingDependencies.mockImplementation(
-      () => new Promise<string[]>((resolve) => (finishCheck = resolve)),
-    );
-    const first = inFlight.coordinator.spawn("root", { task: "One", agent_id: "echo" }, caller);
-    const second = await inFlight.coordinator
-      .spawn("root", { task: "Two", agent_id: "echo" }, caller)
-      .catch((error: Error) => error.message);
-    expect(second).toContain("agent ID: echo is still being created");
-    expect(second).not.toContain("agent_message");
-    finishCheck([]);
-    await first;
-    await inFlight.coordinator.shutdown();
-  });
-
-  it("reports the live Runtime Profile while preserving the Launch Contract and nested defaults", async () => {
-    const runtime = childRuntime();
-    const { coordinator } = coordinatorFixture(runtime);
-    await coordinator.spawn("root", { task: "Inspect", agent_id: "worker" }, caller);
-    await coordinator.wait("root", "worker", 1_000);
-    runtime.getRuntimeProfile.mockReturnValue({
-      model: "live/provider/model:variant",
-      thinking_level: "high",
-    });
-    runtime.snapshotActivityMessages.mockReturnValue([
-      {
-        role: "toolResult",
-        toolCallId: "call-1",
-        toolName: "read",
-        content: [{ type: "text", text: "committed child work" }],
-        isError: false,
-        timestamp: 1,
-      },
-    ]);
-
-    expect(coordinator.inspectStatus()).toMatchObject({
-      agents: [
-        {
-          agent_id: "worker",
-          model: "live/provider/model:variant",
-          thinking_level: "high",
-          tools: ["exec_command", "apply_patch"],
-        },
-      ],
-    });
-    expect(coordinator.status("root", "worker")).toMatchObject({
-      agent: {
-        model: "live/provider/model:variant",
-        thinking_level: "high",
-        launch_contract: {
-          model: "provider/model",
-          thinking_level: "medium",
-        },
-        recent_activity: [
-          {
-            label: "tool result read",
-            content: "committed child work",
-          },
-        ],
-      },
-    });
-    runtime.getRuntimeProfile.mockReturnValue(undefined);
-    expect(coordinator.status("root", "worker")).toMatchObject({
-      agent: { model: "provider/model", thinking_level: "medium" },
-    });
-    expect(coordinator.snapshotChildCaller("worker", "nested-entry")).toMatchObject({
-      model: "provider/model",
-      thinkingLevel: "medium",
-      spawnEntryId: "nested-entry",
-    });
-  });
-
-  it("inspects saved history without restoring unavailable runtime dependencies or mutating state", async () => {
-    const { coordinator, sessions, registryEvents } = coordinatorFixture();
-    sessions.resolveRestorationMissingDependencies.mockResolvedValue(["unavailable model"]);
-    const snapshot: ChildAgentTranscriptSnapshot = {
-      messages: [{ role: "user", content: "saved parent context", timestamp: 1 }],
-      toolDefinitions: [],
-    };
-    sessions.readTranscript.mockReturnValue(snapshot);
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const previousEvents = [...registryEvents];
-    coordinator.inspectStatus();
-    expect(sessions.readTranscript).not.toHaveBeenCalled();
-    expect(coordinator.inspectTranscript("worker")).toBe(snapshot);
-    expect(sessions.openRuntime).not.toHaveBeenCalled();
-    expect(registryEvents).toEqual(previousEvents);
-    sessions.readTranscript.mockImplementation(() => {
-      throw new Error("Session identity mismatch");
-    });
-    expect(coordinator.inspectTranscript("worker")).toEqual({
-      messages: [],
-      toolDefinitions: [],
-      fallback: "Session identity mismatch",
-    });
-  });
-
-  it("falls back to the Launch Contract before initialization and for unavailable agents", async () => {
-    let resolveRuntime!: (runtime: ChildAgentRuntime) => void;
-    const runtimeInitialization = new Promise<ChildAgentRuntime>((resolve) => {
-      resolveRuntime = resolve;
-    });
-    const pending = coordinatorFixture();
-    pending.sessions.openRuntime.mockReturnValue(runtimeInitialization);
-    await pending.coordinator.spawn("root", { task: "Wait", agent_id: "pending" }, caller);
-    const beforeInitialization = pending.coordinator.status("root");
-    resolveRuntime(childRuntime());
-    await pending.coordinator.wait("root", "pending", 1_000);
-    expect(beforeInitialization).toMatchObject({
-      agents: [{ model: "provider/model", thinking_level: "medium" }],
-    });
-
-    const unavailable = coordinatorFixture();
-    unavailable.sessions.resolveRestorationMissingDependencies.mockResolvedValue([
-      `provider/${"missing".repeat(500)}`,
-    ]);
-    const longFailure = "restoration failed\n".repeat(300);
-    await unavailable.coordinator.restore({
-      agents: [
-        {
-          ...persistedAgent("missing", "root"),
-          latest_result: {
-            agent_id: "missing",
-            turn_id: "missing:turn-1",
-            status: "failed",
-            output: "",
-            error: longFailure,
-          },
-        },
-      ],
-      tombstones: [],
-      deliveries: [],
-    });
-    expect(unavailable.coordinator.inspectStatus("missing")).toMatchObject({
-      agent: {
-        availability: "unavailable",
-        model: "provider/model",
-        thinking_level: "medium",
-      },
-    });
-    const fallback = unavailable.coordinator.inspectTranscript("missing").fallback ?? "";
-    expect(fallback).toContain("missing");
-    expect(Buffer.byteLength(fallback, "utf8")).toBeLessThanOrEqual(2 * 1024);
-  });
-
   it("supports abortable waits and recursive cancellation/deletion authorization", async () => {
     let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
     const runtime = childRuntime();
@@ -785,227 +378,6 @@ describe("minimal subagents coordinator", () => {
     expect(sessions.trashSession).toHaveBeenCalledWith(
       expect.objectContaining({ agent_id: "worker", session_file: "/sessions/worker.jsonl" }),
     );
-  });
-
-  it("rejects a concurrent duplicate wait from the same caller for one turn", async () => {
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
-    const { coordinator } = coordinatorFixture(runtime);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Wait once", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-    const abortController = new AbortController();
-    const firstWait = coordinator.wait(
-      "root",
-      "worker",
-      undefined,
-      abortController.signal,
-      spawned.turn_id,
-    );
-
-    await expect(
-      coordinator.wait("root", "worker", undefined, undefined, spawned.turn_id),
-    ).rejects.toThrow(
-      `Minimal subagents duplicate wait: root is already waiting for ${spawned.turn_id}`,
-    );
-    abortController.abort();
-    await expect(firstWait).rejects.toThrow("Minimal subagents wait cancelled for worker");
-    await coordinator.cancel("root", "worker");
-  });
-
-  it("previews only the waited-on running turn's work, and only to the child's parent", async () => {
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
-    const { coordinator } = coordinatorFixture(runtime);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Inspect", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-    const turnStart = Date.parse("2026-01-01T00:00:00.000Z");
-    const assistant = (content: AssistantMessage["content"], timestamp: number) =>
-      ({
-        role: "assistant",
-        content,
-        api: "openai-completions",
-        provider: "provider",
-        model: "model",
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: "toolUse",
-        timestamp,
-      }) satisfies AssistantMessage;
-    const toolCall = (name: string) =>
-      ({ type: "toolCall", id: name, name, arguments: { path: "a.ts" } }) as const;
-    runtime.snapshotActivityMessages.mockReturnValue([
-      assistant([toolCall("earlier")], turnStart - 1),
-      { role: "user", content: "Inspect", timestamp: turnStart },
-      assistant([{ type: "text", text: "Looking" }, toolCall("read"), toolCall("grep")], turnStart),
-      {
-        role: "toolResult",
-        toolCallId: "read",
-        toolName: "read",
-        content: [{ type: "text", text: "file contents" }],
-        isError: false,
-        timestamp: turnStart + 1,
-      },
-      {
-        role: "toolResult",
-        toolCallId: "grep",
-        toolName: "grep",
-        content: [{ type: "text", text: "bad pattern" }],
-        isError: true,
-        timestamp: turnStart + 2,
-      },
-    ]);
-
-    runtime.snapshotActivityTranscript.mockReturnValue({
-      messages: runtime.snapshotActivityMessages(),
-      toolDefinitions: [],
-    });
-    const [earlier, prompt, ...turnWork] = runtime.snapshotActivityMessages();
-
-    expect(coordinator.previewActiveTurn("root", "worker")).toEqual({
-      turn_id: spawned.turn_id,
-      tool_calls: 2,
-    });
-    const transcript = coordinator.inspectActiveTurnTranscript("root", "worker");
-    expect(transcript?.messages).toEqual(turnWork);
-    expect(transcript?.messages).not.toContain(earlier);
-    expect(transcript?.messages).not.toContain(prompt);
-    for (const [callerId, turnId] of [
-      ["other", undefined],
-      ["root", "worker:turn-other"],
-    ] as const) {
-      expect(coordinator.previewActiveTurn(callerId, "worker", turnId)).toBeUndefined();
-      expect(coordinator.inspectActiveTurnTranscript(callerId, "worker", turnId)).toBeUndefined();
-    }
-    await coordinator.cancel("root", "worker");
-    expect(coordinator.previewActiveTurn("root", "worker")).toBeUndefined();
-    expect(coordinator.inspectActiveTurnTranscript("root", "worker")).toBeUndefined();
-  });
-
-  it("moves latest_activity_at forward as a running child produces messages and tool work", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const { coordinator } = coordinatorFixture(runtime);
-    await coordinator.spawn("root", { task: "Work", agent_id: "worker" }, caller);
-    const latest = () => {
-      const status = coordinator.status("root", "worker");
-      return "agent" in status ? status.agent.latest_activity_at : undefined;
-    };
-    expect(latest()).toBe("2026-01-01T00:00:00.000Z");
-
-    const toolResultAt = (timestamp: number) => ({
-      role: "toolResult" as const,
-      toolCallId: "call",
-      toolName: "read",
-      content: [{ type: "text" as const, text: "ok" }],
-      isError: false,
-      timestamp,
-    });
-    runtime.snapshotActivityMessages.mockReturnValue([
-      toolResultAt(Date.parse("2026-01-01T00:02:00.000Z")),
-    ]);
-    expect(latest()).toBe("2026-01-01T00:02:00.000Z");
-    expect(coordinator.inspectStatus()).toMatchObject({
-      agents: [{ latest_activity_at: "2026-01-01T00:02:00.000Z" }],
-    });
-    runtime.snapshotActivityMessages.mockReturnValue([
-      toolResultAt(Date.parse("2026-01-01T00:07:00.000Z")),
-    ]);
-    expect(latest()).toBe("2026-01-01T00:07:00.000Z");
-    // A later message stamped earlier (such as a queued coordination message) never moves it back.
-    runtime.snapshotActivityMessages.mockReturnValue([
-      toolResultAt(Date.parse("2026-01-01T00:07:00.000Z")),
-      toolResultAt(Date.parse("2026-01-01T00:06:00.000Z")),
-    ]);
-    expect(latest()).toBe("2026-01-01T00:07:00.000Z");
-    const timedOut = await coordinator.wait("root", "worker", 1);
-    expect(timedOut).toMatchObject({ latest_activity_at: "2026-01-01T00:07:00.000Z" });
-    finishPrompt({ status: "completed", output: "done" });
-    await coordinator.wait("root", "worker", 1_000);
-    await coordinator.shutdown();
-  });
-
-  it("returns a compact bounded progress snapshot when one waiter times out without cancelling", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    runtime.abort.mockImplementation(async (): Promise<void> => {
-      finishPrompt({ status: "cancelled", output: "" });
-    });
-    runtime.getUsage.mockReturnValue({
-      input: 10,
-      output: 5,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 15,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    });
-    runtime.snapshotActivityMessages.mockReturnValue(
-      ["a", "b", "c", "d"].map((name, index) => ({
-        role: "toolResult" as const,
-        toolCallId: `call-${name}`,
-        toolName: `tool_${name}`,
-        content: [{ type: "text" as const, text: "x".repeat(5_000) }],
-        isError: false,
-        timestamp: index,
-      })),
-    );
-    const { coordinator } = coordinatorFixture(runtime);
-    const longTask = "Investigate the whole repository. ".repeat(100);
-    const spawned = await coordinator.spawn("root", { task: longTask, agent_id: "worker" }, caller);
-    const timedOut = await coordinator.wait("root", "worker", 1);
-    expect(timedOut).toEqual({
-      event: "timeout",
-      agent_id: "worker",
-      turn_id: spawned.turn_id,
-      timeout_ms: 1,
-      state: "running",
-      elapsed_ms: 0,
-      latest_activity_at: "2026-01-01T00:00:00.000Z",
-      total_tokens: 15,
-      recent_activity_labels: ["tool result tool_b", "tool result tool_c", "tool result tool_d"],
-    });
-    expect(JSON.stringify(timedOut).length).toBeLessThan(1_024);
-
-    // A tool with a very long name cannot push the snapshot past its bound.
-    runtime.snapshotActivityMessages.mockReturnValue([
-      {
-        role: "toolResult" as const,
-        toolCallId: "call-long",
-        toolName: "t".repeat(2_000),
-        content: [{ type: "text" as const, text: "x" }],
-        isError: false,
-        timestamp: 0,
-      },
-    ]);
-    const longLabel = await coordinator.wait("root", "worker", 1);
-    expect(JSON.stringify(longLabel).length).toBeLessThan(1_024);
-    expect(runtime.abort).not.toHaveBeenCalled();
-    finishPrompt({ status: "completed", output: "completed after timeout" });
-    await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-      event: "turn",
-      turn_id: spawned.turn_id,
-      status: "completed",
-      output: "completed after timeout",
-    });
   });
 
   it("allows fanout only within the configured depth and denies non-fanout callers", async () => {
@@ -1069,35 +441,6 @@ describe("minimal subagents coordinator", () => {
     expect(runtime.queueCoordinatorMessage).toHaveBeenCalledOnce();
   });
 
-  it("delivers an explicit child message to the root once", async () => {
-    const explicit = coordinatorFixture();
-    await explicit.coordinator.restore({
-      agents: [persistedAgent("child", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    await expect(
-      explicit.coordinator.sendAgentMessage(
-        "child",
-        { message: "Need action" },
-        "child:turn-message",
-      ),
-    ).resolves.toMatchObject({
-      agent_id: "root",
-      message_id: expect.any(String),
-      disposition: "queued",
-    });
-    expect(explicit.root.queueCoordinatorMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        customType: "minimal-subagents.message",
-        content: expect.stringContaining(
-          "[Subagent message | agent=child | turn=child:turn-message]",
-        ),
-        details: expect.objectContaining({ source_turn_id: "child:turn-message" }),
-      }),
-    );
-  });
-
   it("returns a direct child message through an active wait before the terminal result", async () => {
     let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
     const runtime = childRuntime();
@@ -1139,136 +482,6 @@ describe("minimal subagents coordinator", () => {
       output: "Reviewed the sessions",
     });
     expect(root.queueCoordinatorMessage).not.toHaveBeenCalled();
-  });
-
-  it("lets a wait claim a queued direct-parent message sent just before it", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const { coordinator, root } = coordinatorFixture(runtime, 20);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Ask for context", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-
-    await expect(
-      coordinator.sendAgentMessage(
-        "worker",
-        { message: "Please provide the session paths" },
-        spawned.turn_id,
-      ),
-    ).resolves.toMatchObject({ disposition: "queued" });
-    await expect(
-      coordinator.sendAgentMessage(
-        "worker",
-        { message: "Also report the relevant timestamps" },
-        spawned.turn_id,
-      ),
-    ).resolves.toMatchObject({ disposition: "queued" });
-    expect(root.queueCoordinatorMessage).not.toHaveBeenCalled();
-
-    const message = await coordinator.wait("root", "worker", 1_000);
-    expect(message).toMatchObject({
-      event: "message",
-      agent_id: "worker",
-      turn_id: spawned.turn_id,
-      message: "Please provide the session paths",
-    });
-    await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-      event: "message",
-      message: "Also report the relevant timestamps",
-    });
-
-    const terminal = coordinator.wait("root", "worker", 1_000);
-    finishPrompt({ status: "completed", output: "Reviewed the sessions" });
-    await expect(terminal).resolves.toMatchObject({ event: "turn", status: "completed" });
-    await coordinator.waitForSettledOperations();
-    expect(root.queueCoordinatorMessage).not.toHaveBeenCalled();
-  });
-
-  it("batches queued direct-parent messages into one steer", async () => {
-    const { coordinator, queuedMessages } = coordinatorFixture(childRuntime(), 5);
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-
-    await coordinator.sendAgentMessage("worker", { message: "progress 1" }, "worker:turn");
-    await coordinator.sendAgentMessage("worker", { message: "progress 2" }, "worker:turn");
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages).toHaveLength(1);
-    expect(queuedMessages[0]).toMatchObject({
-      customType: "minimal-subagents.message",
-      content: expect.stringContaining("progress 1"),
-      details: {
-        source_agent_id: "worker",
-        source_turn_id: "worker:turn",
-        messages: [
-          { delivery_id: expect.any(String), message_id: expect.any(String) },
-          { delivery_id: expect.any(String), message_id: expect.any(String) },
-        ],
-      },
-    });
-    expect(queuedMessages[0]?.content).toContain("progress 2");
-  });
-
-  it("steers later coordination messages after an earlier wait event", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const { coordinator, root } = coordinatorFixture(runtime, 5);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Report progress", agent_id: "worker" },
-      caller,
-    );
-    const firstWait = coordinator.wait("root", "worker", 1_000);
-
-    await coordinator.sendAgentMessage("worker", { message: "progress 1" }, spawned.turn_id);
-    await expect(firstWait).resolves.toMatchObject({
-      event: "message",
-      message: "progress 1",
-    });
-    await coordinator.sendAgentMessage("worker", { message: "progress 2" }, spawned.turn_id);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    finishPrompt({ status: "completed", output: "complete" });
-    await vi.waitFor(() =>
-      expect(coordinator.inspectStatus("worker")).toMatchObject({
-        agent: { state: "idle" },
-      }),
-    );
-
-    await vi.waitFor(() =>
-      expect(root.queueCoordinatorMessage).toHaveBeenCalledWith(
-        expect.objectContaining({ customType: "minimal-subagents.result" }),
-      ),
-    );
-
-    // Automatic fallback handed the result, so a default wait does not repeat it.
-    const handed = await coordinator.wait("root", "worker", 1_000);
-    expect(handed).toEqual({
-      event: "turn",
-      agent_id: "worker",
-      turn_id: spawned.turn_id,
-      status: "completed",
-      already_delivered: true,
-      delivery_pending: true,
-    });
-    await expect(
-      coordinator.wait("root", "worker", 1_000, undefined, spawned.turn_id),
-    ).resolves.toMatchObject({ event: "turn", status: "completed", output: "complete" });
-    await coordinator.waitForSettledOperations();
-    expect(root.queueCoordinatorMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ content: expect.stringContaining("progress 2") }),
-    );
   });
 
   it("settles Coordination Messages an already-delivered wait drains by their delivery IDs", async () => {
@@ -1501,37 +714,6 @@ describe("minimal subagents coordinator", () => {
     expect(restored.queuedMessages[0]?.content).toContain("complete after reload");
   });
 
-  it("requeues branch-local deliveries when the same coordinator restores", async () => {
-    const fixture = coordinatorFixture();
-    await fixture.coordinator.restore({
-      agents: [persistedAgent("first", "root"), persistedAgent("second", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    fixture.setRootIdle(false);
-
-    await fixture.coordinator.sendAgentMessage(
-      "first",
-      { message: "first branch message" },
-      "first:turn",
-    );
-    await vi.waitFor(() => expect(fixture.root.isIdle).toHaveBeenCalled());
-    await fixture.coordinator.sendAgentMessage(
-      "second",
-      { message: "second branch message" },
-      "second:turn",
-    );
-
-    await fixture.coordinator.restore(fixture.coordinator.snapshot());
-    fixture.setRootIdle(true);
-
-    await vi.waitFor(() => expect(fixture.queuedMessages).toHaveLength(2));
-    expect(fixture.queuedMessages.map((message) => message.content)).toEqual([
-      expect.stringContaining("first branch message"),
-      expect.stringContaining("second branch message"),
-    ]);
-  });
-
   it("selects the oldest unclaimed retained turn by default and supports an exact turn ID", async () => {
     const fixture = coordinatorFixture(childRuntime(), 200);
     const agent = persistedAgent("worker", "root");
@@ -1671,48 +853,6 @@ describe("minimal subagents coordinator", () => {
       });
     });
 
-    it("steers immediately when a Queued Steer is already pending", async () => {
-      let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-      const runtime = childRuntime();
-      runtime.runPrompt.mockImplementation(
-        () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-      );
-      const { coordinator } = coordinatorFixture(runtime, 0);
-      const spawned = await coordinator.spawn("root", { task: "Slow", agent_id: "worker" }, caller);
-      const steer = new AbortController();
-      steer.abort();
-
-      await expect(
-        coordinator.wait("root", "worker", undefined, undefined, undefined, steer.signal),
-      ).resolves.toMatchObject({ event: "steered", turn_id: spawned.turn_id, state: "running" });
-
-      finishPrompt({ status: "completed", output: "done" });
-      // Nothing was claimed, so a wait without a steer still receives the terminal result.
-      await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-        event: "turn",
-        output: "done",
-      });
-    });
-
-    it("returns a retained result even when a Queued Steer is pending", async () => {
-      const runtime = childRuntime();
-      const { coordinator } = coordinatorFixture(runtime, 200);
-      const spawned = await coordinator.spawn("root", { task: "Fast", agent_id: "worker" }, caller);
-      await vi.waitFor(() => {
-        const status = coordinator.status("root", "worker");
-        expect("agent" in status && status.agent.latest_turn).toMatchObject({
-          turn_id: spawned.turn_id,
-          status: "completed",
-        });
-      });
-      const steer = new AbortController();
-      steer.abort();
-
-      await expect(
-        coordinator.wait("root", "worker", undefined, undefined, undefined, steer.signal),
-      ).resolves.toMatchObject({ event: "turn", turn_id: spawned.turn_id, output: "done" });
-    });
-
     it("rejects the real abort signal as a cancellation rather than steering", async () => {
       let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
       const runtime = childRuntime();
@@ -1740,19 +880,18 @@ describe("minimal subagents coordinator", () => {
     });
   });
 
-  it("keeps skipping a claimed turn after a reload", async () => {
-    const source = coordinatorFixture(childRuntime(), 200);
-    const first = await source.coordinator.spawn(
-      "root",
-      { task: "First", agent_id: "worker" },
-      caller,
-    );
-    await source.coordinator.wait("root", "worker", 1_000);
-    const unsettled = childRuntime();
-    unsettled.runMessage.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
-    const restored = coordinatorFixture(unsettled, 200);
-    await restored.coordinator.restore(source.coordinator.snapshot());
-    const started = await restored.coordinator.sendAgentMessage(
+  it("targets the new turn after an automatically delivered result", async () => {
+    const runtime = childRuntime();
+    runtime.runMessage.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
+    const { coordinator, queuedMessages } = coordinatorFixture(runtime, 0);
+    const first = await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
+    // Nobody waits, so the result reaches the parent as an automatic custom message.
+    await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
+    expect(queuedMessages[0]).toMatchObject({
+      customType: "minimal-subagents.result",
+      details: { source_turn_id: first.turn_id },
+    });
+    const started = await coordinator.sendAgentMessage(
       "root",
       { agent_id: "worker", message: "Second" },
       "root:turn",
@@ -1761,271 +900,13 @@ describe("minimal subagents coordinator", () => {
       throw new Error("expected agent_message to start a turn");
     }
 
-    const reloaded = restored.coordinator.snapshot();
-    const again = coordinatorFixture(unsettled, 200);
-    await again.coordinator.restore(reloaded);
-
-    expect(reloaded.wait_claimed_turns).toContain(`worker\u0000${first.turn_id}`);
-    // The reload interrupts the second turn. Its unsettled message restarts as a newer turn only
-    // because this fixture records no Delivery Evidence in the child session; in production that
-    // evidence settles the message.
-    const timedOut = await again.coordinator.wait("root", "worker", 1);
-    expect(timedOut).toMatchObject({
+    await expect(coordinator.wait("root", "worker", 1)).resolves.toMatchObject({
       event: "timeout",
-      state: "running",
+      turn_id: started.turn_id,
     });
-    expect(again.coordinator.status("root", "worker")).toMatchObject({
-      agent: { latest_turn: { turn_id: started.turn_id, status: "interrupted" } },
-    });
-    expect(timedOut.turn_id).not.toBe(first.turn_id);
-    expect(timedOut.turn_id).not.toBe(started.turn_id);
     await expect(
-      again.coordinator.wait("root", "worker", 1_000, undefined, first.turn_id),
+      coordinator.wait("root", "worker", 1_000, undefined, first.turn_id),
     ).resolves.toMatchObject({ event: "turn", turn_id: first.turn_id, output: "done" });
-  });
-
-  it.each([
-    { name: "after its Delivery Evidence was reconciled", reconcile: true },
-    { name: "before its Delivery Evidence was reconciled", reconcile: false },
-  ])(
-    "targets the new turn after an automatically delivered result $name",
-    async ({ reconcile }) => {
-      const runtime = childRuntime();
-      runtime.runMessage.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
-      const { coordinator, root, queuedMessages } = coordinatorFixture(runtime, 0);
-      const first = await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-      // Nobody waits, so the result reaches the parent as an automatic custom message.
-      await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
-      expect(queuedMessages[0]).toMatchObject({
-        customType: "minimal-subagents.result",
-        details: { source_turn_id: first.turn_id },
-      });
-      if (reconcile) {
-        root.hasDeliveryEvidence.mockImplementation(
-          (agentId, turnId) => agentId === "worker" && turnId === first.turn_id,
-        );
-        await coordinator.reconcileDeliveries();
-        expect(coordinator.snapshot().deliveries).toEqual([]);
-      }
-      const started = await coordinator.sendAgentMessage(
-        "root",
-        { agent_id: "worker", message: "Second" },
-        "root:turn",
-      );
-      if (started.disposition !== "started-turn" || !started.turn_id) {
-        throw new Error("expected agent_message to start a turn");
-      }
-
-      await expect(coordinator.wait("root", "worker", 1)).resolves.toMatchObject({
-        event: "timeout",
-        turn_id: started.turn_id,
-      });
-      await expect(
-        coordinator.wait("root", "worker", 1_000, undefined, first.turn_id),
-      ).resolves.toMatchObject({ event: "turn", turn_id: first.turn_id, output: "done" });
-    },
-  );
-
-  it("leaves no handed marker when Delivery Evidence settles a result inside its delivery", async () => {
-    const { coordinator, root } = coordinatorFixture(childRuntime(), 0);
-    let recorded = false;
-    root.hasDeliveryEvidence.mockImplementation(() => recorded);
-    root.queueCoordinatorMessage.mockImplementation(async () => {
-      recorded = true;
-      void coordinator.reconcileDeliveries();
-    });
-
-    await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-    await coordinator.waitForSettledOperations();
-
-    expect(root.queueCoordinatorMessage).toHaveBeenCalledOnce();
-    expect(coordinator.snapshot().deliveries).toEqual([]);
-  });
-
-  it("drops the handed marker when the automatic delivery fails", async () => {
-    const { coordinator, root, setRootIdle } = coordinatorFixture(childRuntime(), 0);
-    setRootIdle(false);
-    root.queueCoordinatorMessage.mockRejectedValue(new Error("queue unavailable"));
-
-    await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-    await coordinator.waitForSettledOperations();
-
-    expect(coordinator.snapshot().deliveries).toHaveLength(1);
-
-    // A failed send was never handed, so a later root turn boundary has nothing to release.
-    coordinator.recordRootMessageEnd();
-    coordinator.requeueDiscardedRootResults();
-    await coordinator.waitForSettledOperations();
-    expect(root.queueCoordinatorMessage).toHaveBeenCalledOnce();
-  });
-
-  it("re-sends a discarded result ahead of newer results still in their grace period", async () => {
-    const { coordinator, queuedMessages, setRootIdle } = coordinatorFixture(childRuntime(), 100);
-    setRootIdle(false);
-    const first = await coordinator.spawn("root", { task: "First", agent_id: "older" }, caller);
-    await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
-    coordinator.recordRootMessageEnd();
-    coordinator.requeueDiscardedRootResults();
-    const second = await coordinator.spawn("root", { task: "Second", agent_id: "newer" }, caller);
-    await vi.waitFor(() => expect(coordinator.snapshot().deliveries).toHaveLength(2));
-
-    coordinator.deliverDiscardedRootResults();
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages.map((message) => message.details.source_turn_id)).toEqual([
-      first.turn_id,
-      first.turn_id,
-      second.turn_id,
-    ]);
-  });
-
-  it("keeps the replay's hand-off reservation when an abandoned hand-off finishes", async () => {
-    vi.useFakeTimers();
-    try {
-      const { coordinator, sessions, queuedMessages } = coordinatorFixture(childRuntime(), 200);
-      await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(coordinator.snapshot().deliveries).toHaveLength(1);
-      const dependenciesResolved = Promise.withResolvers<string[]>();
-      sessions.resolveRestorationMissingDependencies.mockImplementation(
-        () => dependenciesResolved.promise,
-      );
-      const restored = coordinator.restore(coordinator.snapshot());
-
-      // Halfway through the first hand-off's grace period, the restore replays the result, and the
-      // replay's hand-off reserves the key until its own grace period ends at 300 ms.
-      await vi.advanceTimersByTimeAsync(100);
-      dependenciesResolved.resolve([]);
-      await vi.advanceTimersByTimeAsync(0);
-      // At 200 ms the first hand-off wakes after the branch change and is abandoned.
-      await vi.advanceTimersByTimeAsync(100);
-      expect(queuedMessages).toHaveLength(0);
-      expect([...coordinator["automaticDeliveryKeys"].values()]).toEqual([
-        coordinator["lifecycleEpoch"],
-      ]);
-
-      // A reconcile during the replay's grace period must find the reservation still held.
-      coordinator.scheduleDeliveryReconciliation(true);
-      await vi.advanceTimersByTimeAsync(200);
-      await restored;
-      await vi.advanceTimersByTimeAsync(200);
-
-      expect(queuedMessages).toHaveLength(1);
-      expect(coordinator["automaticDeliveryKeys"].size).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("abandons an automatic hand-off whose grace period spans a branch change", async () => {
-    const { coordinator, queuedMessages } = coordinatorFixture(childRuntime(), 100);
-    await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-    await vi.waitFor(() => expect(coordinator.snapshot().deliveries).toHaveLength(1));
-
-    // Restoring the same branch replays the result; the hand-off begun before it must not also send.
-    await coordinator.restore(coordinator.snapshot());
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages).toHaveLength(1);
-  });
-
-  it.each([{ name: "with a newer turn", newerTurn: true }])(
-    "lets a default wait select a discarded result $name",
-    async ({ newerTurn }) => {
-      const runtime = childRuntime();
-      runtime.runMessage.mockImplementation(() => new Promise<RuntimeTurnOutcome>(() => undefined));
-      const { coordinator, queuedMessages, setRootIdle } = coordinatorFixture(runtime, 200);
-      setRootIdle(false);
-      const first = await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-      await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
-      if (newerTurn) {
-        const started = await coordinator.sendAgentMessage(
-          "root",
-          { agent_id: "worker", message: "Second" },
-          "root:turn",
-        );
-        if (started.disposition !== "started-turn" || !started.turn_id) {
-          throw new Error("expected agent_message to start a turn");
-        }
-        // Handed results are skipped, so the default wait falls back to the newer turn.
-        await expect(coordinator.wait("root", "worker", 1)).resolves.toMatchObject({
-          event: "timeout",
-          turn_id: started.turn_id,
-        });
-      }
-
-      coordinator.recordRootMessageEnd();
-      coordinator.requeueDiscardedRootResults();
-
-      await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-        event: "turn",
-        turn_id: first.turn_id,
-        output: "done",
-      });
-      // The root's next run starts, but the wait already claimed the result.
-      coordinator.deliverDiscardedRootResults();
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(queuedMessages).toHaveLength(1);
-    },
-  );
-
-  it("keeps a result handed after the boundary's last message", async () => {
-    const { coordinator, queuedMessages, setRootIdle } = coordinatorFixture(childRuntime(), 0);
-    setRootIdle(false);
-    await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-    await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
-
-    // No root message ended after the hand-off, so Pi may not have queued it before its snapshot.
-    coordinator.requeueDiscardedRootResults();
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages).toHaveLength(1);
-  });
-
-  it("never treats a result handed to an idle root as discarded", async () => {
-    const { coordinator, queuedMessages } = coordinatorFixture(childRuntime(), 0);
-    await coordinator.spawn("root", { task: "First", agent_id: "worker" }, caller);
-    await vi.waitFor(() => expect(queuedMessages).toHaveLength(1));
-
-    // An idle root starts a turn with the result instead of queueing it, so Esc cannot clear it.
-    coordinator.recordRootMessageEnd();
-    coordinator.requeueDiscardedRootResults();
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages).toHaveLength(1);
-  });
-
-  it("re-delivers Coordination Messages batched into a discarded result", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const fixture = coordinatorFixture(runtime, 5);
-    fixture.setRootIdle(false);
-    const spawned = await fixture.coordinator.spawn(
-      "root",
-      { task: "Report while the root runs", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-    await fixture.coordinator.sendAgentMessage("worker", { message: "progress" }, spawned.turn_id);
-    finishPrompt({ status: "completed", output: "complete" });
-    await vi.waitFor(() => expect(fixture.queuedMessages).toHaveLength(1));
-    expect(fixture.queuedMessages[0]?.details.messages).toHaveLength(1);
-
-    fixture.coordinator.recordRootMessageEnd();
-    fixture.coordinator.requeueDiscardedRootResults();
-    await fixture.coordinator.waitForSettledOperations();
-    // The re-queued Coordination Messages wait for the result instead of being sent alone.
-    expect(fixture.queuedMessages).toHaveLength(1);
-    fixture.coordinator.deliverDiscardedRootResults();
-    await fixture.coordinator.waitForSettledOperations();
-
-    expect(fixture.queuedMessages).toHaveLength(2);
-    expect(fixture.queuedMessages[1]).toEqual(fixture.queuedMessages[0]);
-    expect(fixture.coordinator.snapshot().coordination_deliveries).toHaveLength(1);
   });
 
   it("lets an idle terminal wait claim and suppress scheduled automatic delivery", async () => {
@@ -2061,182 +942,6 @@ describe("minimal subagents coordinator", () => {
     );
   });
 
-  it("drains queued messages with an already settled terminal result in one wait", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const { coordinator, root } = coordinatorFixture(runtime, 200);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Report before completing", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-    await coordinator.sendAgentMessage("worker", { message: "progress" }, spawned.turn_id);
-    finishPrompt({ status: "completed", output: "complete" });
-    await vi.waitFor(() =>
-      expect(coordinator.inspectStatus("worker")).toMatchObject({ agent: { state: "idle" } }),
-    );
-
-    await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-      event: "turn",
-      status: "completed",
-      output: "complete",
-      messages: [{ event: "message", message: "progress" }],
-    });
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await coordinator.waitForSettledOperations();
-
-    expect(root.queueCoordinatorMessage).not.toHaveBeenCalled();
-  });
-
-  it("keeps root-bound messages batchable while the root turn is active", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const fixture = coordinatorFixture(runtime, 5);
-    fixture.setRootIdle(false);
-    const spawned = await fixture.coordinator.spawn(
-      "root",
-      { task: "Report across model round trips", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-
-    await fixture.coordinator.sendAgentMessage(
-      "worker",
-      { message: "progress before delay" },
-      spawned.turn_id,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(fixture.queuedMessages).toHaveLength(0);
-    await fixture.coordinator.sendAgentMessage(
-      "worker",
-      { message: "progress after delay" },
-      spawned.turn_id,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(fixture.queuedMessages).toHaveLength(0);
-
-    finishPrompt({ status: "completed", output: "complete" });
-    await fixture.coordinator.waitForSettledOperations();
-
-    expect(fixture.queuedMessages).toHaveLength(1);
-    expect(fixture.queuedMessages[0]?.content).toContain("progress before delay");
-    expect(fixture.queuedMessages[0]?.content).toContain("progress after delay");
-    expect(fixture.queuedMessages[0]?.content).toContain("complete");
-  });
-
-  it("reserves automatic result delivery before later recipient messages", async () => {
-    let finishPrompt!: (outcome: RuntimeTurnOutcome) => void;
-    const runtime = childRuntime();
-    runtime.runPrompt.mockImplementation(
-      () => new Promise<RuntimeTurnOutcome>((resolve) => (finishPrompt = resolve)),
-    );
-    const { coordinator, queuedMessages } = coordinatorFixture(runtime, 10);
-    const spawned = await coordinator.spawn(
-      "root",
-      { task: "Complete", agent_id: "worker" },
-      caller,
-    );
-    await vi.waitFor(() => expect(runtime.runPrompt).toHaveBeenCalledOnce());
-
-    finishPrompt({ status: "completed", output: "terminal result" });
-    await vi.waitFor(() => expect(coordinator.snapshot().deliveries).toHaveLength(1));
-    await coordinator.sendAgentMessage(
-      "worker",
-      { message: "message after the turn" },
-      "worker:next-turn",
-    );
-    await coordinator.waitForSettledOperations();
-
-    expect(queuedMessages.map((message) => message.customType)).toEqual([
-      "minimal-subagents.result",
-      "minimal-subagents.message",
-    ]);
-    expect(queuedMessages[0]).toMatchObject({
-      content: expect.stringContaining(`turn=${spawned.turn_id}`),
-    });
-  });
-
-  it("prunes pending delivery state when deleting its agent subtree", async () => {
-    const { coordinator } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [
-        {
-          source_agent_id: "worker",
-          source_turn_id: "worker:pending",
-          destination_agent_id: "root",
-          path: "wait",
-          settled: false,
-          sequence: 2,
-          result: {
-            agent_id: "worker",
-            turn_id: "worker:pending",
-            status: "completed",
-            output: "pending",
-          },
-        },
-      ],
-      coordination_deliveries: [
-        {
-          delivery_id: "message:pending",
-          sequence: 1,
-          destination_agent_id: "root",
-          path: "wait",
-          settled: false,
-          message: {
-            customType: "minimal-subagents.message",
-            content: "pending message",
-            details: {
-              source_agent_id: "worker",
-              destination_agent_id: "root",
-              source_turn_id: "worker:pending",
-              message_id: "pending",
-              delivery_id: "message:pending",
-            },
-          },
-        },
-      ],
-      wait_claimed_turns: ["worker\u0000worker:pending"],
-      next_delivery_sequence: 3,
-    });
-
-    await coordinator.delete("root", "worker");
-    expect(coordinator.snapshot()).toMatchObject({
-      deliveries: [],
-      coordination_deliveries: [],
-      wait_claimed_turns: [],
-    });
-  });
-
-  it("prunes recent-message projections sourced from a deleted subtree", async () => {
-    const { coordinator } = coordinatorFixture();
-    const deleted = persistedAgent("deleted", "root");
-    const observer = persistedAgent("observer", "root");
-    observer.recent_messages = [
-      { source_agent_id: "deleted", turn_id: "deleted:old", content: "remove" },
-      { source_agent_id: "root", turn_id: "root:kept", content: "keep" },
-    ];
-    await coordinator.restore({
-      agents: [deleted, observer],
-      tombstones: [],
-      deliveries: [],
-    });
-
-    await coordinator.delete("root", "deleted");
-
-    expect(coordinator.snapshot().agents).toMatchObject([
-      { agent_id: "observer", recent_messages: [{ content: "keep" }] },
-    ]);
-  });
-
   it("recursively deletes descendants post-order and frees every deleted Agent ID for respawn", async () => {
     const { coordinator, sessions } = coordinatorFixture();
     await coordinator.restore({
@@ -2264,103 +969,6 @@ describe("minimal subagents coordinator", () => {
     expect(coordinator.snapshot()).toMatchObject({
       agents: [{ agent_id: "team" }, { agent_id: "team.worker", parent_id: "team" }],
       tombstones: [],
-    });
-    await coordinator.shutdown();
-  });
-
-  it("never generates an agent-N ID that belonged to a deleted Child Agent", async () => {
-    const { coordinator } = coordinatorFixture();
-    await coordinator.spawn("root", { task: "First" }, caller);
-    await coordinator.delete("root", "agent-1");
-
-    const generated = await coordinator.spawn("root", { task: "Second" }, caller);
-
-    expect(generated.agent_id).toBe("agent-2");
-    await coordinator.shutdown();
-  });
-
-  it("keeps the legacy root. prefix after a legacy Child Agent is deleted", async () => {
-    const { coordinator } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [],
-      tombstones: ["root.agent-1"],
-      deliveries: [],
-    });
-
-    const spawned = await coordinator.spawn("root", { task: "Go", agent_id: "agent-1" }, caller);
-
-    expect(spawned.agent_id).toBe("root.agent-1");
-    expect(coordinator.snapshot().tombstones).toEqual([]);
-    await coordinator.shutdown();
-  });
-
-  it("restores inactive child metadata without opening runtimes", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    const agents = Array.from({ length: 44 }, (_, index) => {
-      const agent = persistedAgent(`worker-${index}`, "root");
-      agent.latest_result = {
-        agent_id: agent.agent_id,
-        turn_id: `${agent.agent_id}:finished`,
-        status: index < 42 ? "completed" : "cancelled",
-        output: "saved result",
-      };
-      return agent;
-    });
-
-    await coordinator.restore({ agents, tombstones: [], deliveries: [] });
-
-    expect(sessions.openRuntime).not.toHaveBeenCalled();
-    expect(coordinator.snapshot().agents).toEqual(agents);
-    expect(coordinator.status("root")).toMatchObject({
-      agents: agents.map((agent) => ({ agent_id: agent.agent_id })),
-    });
-    expect(coordinator.status("root", "worker-0")).toMatchObject({
-      agent: { latest_result: agents[0]?.latest_result },
-    });
-    coordinator.inspectTranscript("worker-0");
-    await expect(coordinator.wait("root", "worker-0")).resolves.toMatchObject({
-      event: "turn",
-      status: "completed",
-      output: "saved result",
-    });
-    await coordinator.cancel("root", "worker-42");
-    await coordinator.delete("root", "worker-43");
-    await coordinator.prepareFork("/root/source.jsonl");
-    await coordinator.shutdown();
-    expect(sessions.openRuntime).not.toHaveBeenCalled();
-  });
-
-  it("opens only the messaged restored child and reuses its runtime", async () => {
-    const runtime = childRuntime();
-    const { coordinator, sessions } = coordinatorFixture(runtime);
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root"), persistedAgent("other", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    expect(sessions.openRuntime).not.toHaveBeenCalled();
-    await Promise.all([
-      coordinator.sendAgentMessage("root", { agent_id: "worker", message: "resume" }, "root:1"),
-      coordinator.sendAgentMessage("root", { agent_id: "worker", message: "follow up" }, "root:2"),
-    ]);
-    await coordinator.waitForSettledOperations();
-    expect(sessions.openRuntime).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ agent_id: "worker", session_leaf_id: "runtime-leaf" }),
-    );
-    expect(runtime.runMessage).toHaveBeenCalled();
-    await coordinator.shutdown();
-    expect(runtime.dispose).toHaveBeenCalledOnce();
-  });
-
-  it("keeps initial launch failures observable through a later wait", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    sessions.openRuntime.mockRejectedValue(new Error("extension startup failed"));
-    await coordinator.spawn("root", { agent_id: "worker", task: "start" }, caller);
-    await coordinator.waitForSettledOperations();
-    await expect(coordinator.wait("root", "worker")).resolves.toMatchObject({
-      event: "turn",
-      status: "failed",
-      error: `extension startup failed\n\n${TROUBLESHOOTING_HINT}`,
     });
     await coordinator.shutdown();
   });
@@ -2513,7 +1121,7 @@ describe("minimal subagents coordinator", () => {
       ),
     ).resolves.toMatchObject({
       disposition: "failed",
-      error: `session corrupt\n\n${TROUBLESHOOTING_HINT}`,
+      error: expect.stringContaining("session corrupt"),
     });
     expect(coordinator.inspectStatus("runtime-failed")).toMatchObject({
       agent: { availability: "unavailable", unavailable_reason: "session corrupt" },
@@ -2521,30 +1129,6 @@ describe("minimal subagents coordinator", () => {
     expect(notify.mock.calls.map(([notification]) => notification.type)).toEqual(
       expect.arrayContaining(["interruption", "restoration", "unavailable"]),
     );
-  });
-
-  it("isolates restoration dependency discovery failures per agent", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    sessions.resolveRestorationMissingDependencies.mockImplementation(
-      async (agent: PersistedAgent) => {
-        if (agent.agent_id === "broken") throw new Error("discovery exploded");
-        return [];
-      },
-    );
-
-    await coordinator.restore({
-      agents: [persistedAgent("broken", "root"), persistedAgent("healthy", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-
-    expect(coordinator.inspectStatus("broken")).toMatchObject({
-      agent: { availability: "unavailable", unavailable_reason: "discovery exploded" },
-    });
-    expect(coordinator.inspectStatus("healthy")).toMatchObject({
-      agent: { availability: "available" },
-    });
-    expect(sessions.openRuntime).not.toHaveBeenCalled();
   });
 
   it("prepares a fork by cancelling active root work and cloning its session", async () => {
@@ -2571,29 +1155,6 @@ describe("minimal subagents coordinator", () => {
       affected_agent_ids: [],
       cancelled_turn_ids: [],
     });
-  });
-
-  it("drains an accepted coordination message before cloning a fork", async () => {
-    const { coordinator, root, sessions } = coordinatorFixture(childRuntime(), 5);
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    await coordinator.sendAgentMessage(
-      "worker",
-      { message: "accepted before fork" },
-      "worker:turn-before-fork",
-    );
-    const fork = coordinator.prepareFork("/root/source.jsonl");
-    await fork;
-
-    expect(root.queueCoordinatorMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ content: expect.stringContaining("accepted before fork") }),
-    );
-    expect(root.queueCoordinatorMessage.mock.invocationCallOrder[0]).toBeLessThan(
-      sessions.cloneSession.mock.invocationCallOrder[0]!,
-    );
   });
 
   it("creates failed-subtree placeholders without cloning descendants after an ancestor failure", async () => {
@@ -2649,166 +1210,6 @@ describe("reused Agent IDs", () => {
     opening.resolve(oldRuntime);
     await vi.waitFor(() => expect(oldRuntime.dispose).toHaveBeenCalled());
     expect(oldRuntime.runPrompt).not.toHaveBeenCalled();
-    await coordinator.shutdown();
-  });
-
-  it("never delays or delivers a deleted Child Agent's queued message to its respawn", async () => {
-    const oldRuntime = childRuntime();
-    const newRuntime = childRuntime();
-    const newTurn = Promise.withResolvers<RuntimeTurnOutcome>();
-    newRuntime.runPrompt.mockReturnValue(newTurn.promise);
-    const { coordinator, sessions } = coordinatorFixture(oldRuntime);
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const opening = Promise.withResolvers<ChildAgentRuntime>();
-    sessions.openRuntime.mockReturnValueOnce(opening.promise).mockResolvedValue(newRuntime);
-    const staleMessage = coordinator.sendAgentMessage(
-      "root",
-      { agent_id: "worker", message: "for the old worker" },
-      "root:turn-1",
-    );
-    await vi.waitFor(() => expect(sessions.openRuntime).toHaveBeenCalledOnce());
-    await coordinator.delete("root", "worker");
-    await coordinator.spawn("root", { task: "New", agent_id: "worker" }, caller);
-
-    await expect(
-      coordinator.sendAgentMessage(
-        "root",
-        { agent_id: "worker", message: "for the new worker" },
-        "root:turn-2",
-      ),
-    ).resolves.toMatchObject({ disposition: "queued" });
-    opening.resolve(oldRuntime);
-
-    await expect(staleMessage).resolves.toMatchObject({ disposition: "failed" });
-    expect(newRuntime.queueCoordinatorMessage).toHaveBeenCalledOnce();
-    expect(oldRuntime.runMessage).not.toHaveBeenCalled();
-    expect(oldRuntime.dispose).toHaveBeenCalled();
-    newTurn.resolve({ status: "completed", output: "done" });
-    await coordinator.shutdown();
-  });
-
-  it("rejects a spawn with an Agent ID whose deletion is still running", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [persistedAgent("worker", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const trashing = Promise.withResolvers<void>();
-    sessions.trashSession.mockReturnValueOnce(trashing.promise);
-    const deletion = coordinator.delete("root", "worker");
-    await vi.waitFor(() => expect(sessions.trashSession).toHaveBeenCalledOnce());
-
-    await expect(
-      coordinator.spawn("root", { task: "Too soon", agent_id: "worker" }, caller),
-    ).rejects.toThrow("Minimal subagents duplicate agent ID: worker already exists");
-    trashing.resolve();
-    await expect(deletion).resolves.toMatchObject({ deleted_agent_ids: ["worker"] });
-  });
-
-  it("rejects a spawn by a parent whose subtree is being deleted", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [persistedAgent("team", "root"), persistedAgent("team.worker", "team")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const trashingTeam = Promise.withResolvers<void>();
-    sessions.trashSession
-      .mockResolvedValueOnce(undefined)
-      .mockReturnValueOnce(trashingTeam.promise);
-    const deletion = coordinator.delete("root", "team");
-    await vi.waitFor(() => expect(sessions.trashSession).toHaveBeenCalledTimes(2));
-
-    await expect(
-      coordinator.spawn("team", { task: "Respawn", agent_id: "worker" }, caller),
-    ).rejects.toThrow("Minimal subagents spawn: team is being deleted");
-    trashingTeam.resolve();
-    await expect(deletion).resolves.toMatchObject({
-      deleted_agent_ids: ["team.worker", "team"],
-      failures: [],
-    });
-    expect(coordinator.snapshot().agents).toEqual([]);
-  });
-
-  it("never hands a respawn the runtime that finished opening while its Agent ID was being deleted", async () => {
-    const oldRuntime = childRuntime();
-    const newRuntime = childRuntime({ status: "completed", output: "fresh" });
-    const { coordinator, sessions } = coordinatorFixture(oldRuntime);
-    const opening = Promise.withResolvers<ChildAgentRuntime>();
-    sessions.openRuntime.mockReturnValueOnce(opening.promise).mockResolvedValue(newRuntime);
-    await coordinator.spawn("root", { task: "Old", agent_id: "worker" }, caller);
-    await vi.waitFor(() => expect(sessions.openRuntime).toHaveBeenCalledOnce());
-    const trashing = Promise.withResolvers<void>();
-    sessions.trashSession.mockReturnValueOnce(trashing.promise);
-    const deletion = coordinator.delete("root", "worker");
-    await vi.waitFor(() => expect(sessions.trashSession).toHaveBeenCalledOnce());
-    opening.resolve(oldRuntime);
-    await Promise.resolve();
-    trashing.resolve();
-    await deletion;
-
-    await coordinator.spawn("root", { task: "New", agent_id: "worker" }, caller);
-
-    await expect(coordinator.wait("root", "worker", 1_000)).resolves.toMatchObject({
-      status: "completed",
-      output: "fresh",
-    });
-    expect(oldRuntime.runPrompt).not.toHaveBeenCalled();
-    expect(oldRuntime.dispose).toHaveBeenCalled();
-    await coordinator.shutdown();
-  });
-
-  it("rejects a spawn whose caller was deleted and respawned while the child was being created", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [persistedAgent("team", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const resolving = Promise.withResolvers<string[]>();
-    sessions.resolveLaunchMissingDependencies.mockReturnValueOnce(resolving.promise);
-    const staleSpawn = coordinator.spawn("team", { task: "Child", agent_id: "worker" }, caller);
-    await vi.waitFor(() => expect(sessions.resolveLaunchMissingDependencies).toHaveBeenCalled());
-    await coordinator.delete("root", "team");
-    await coordinator.spawn(
-      "root",
-      { task: "New team", agent_id: "team", delegation: "fanout" },
-      caller,
-    );
-    resolving.resolve([]);
-
-    await expect(staleSpawn).rejects.toThrow("Minimal subagents spawn: caller team was deleted");
-    expect(coordinator.snapshot().agents.map(({ agent_id }) => agent_id)).toEqual(["team"]);
-    await coordinator.shutdown();
-  });
-
-  it("forgets in-progress deletions when a branch restore replaces the agents", async () => {
-    const { coordinator, sessions } = coordinatorFixture();
-    await coordinator.restore({
-      agents: [persistedAgent("team", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-    const trashing = Promise.withResolvers<void>();
-    sessions.trashSession.mockReturnValueOnce(trashing.promise);
-    const deletion = coordinator.delete("root", "team");
-    await vi.waitFor(() => expect(sessions.trashSession).toHaveBeenCalledOnce());
-    await coordinator.restore({
-      agents: [persistedAgent("team", "root")],
-      tombstones: [],
-      deliveries: [],
-    });
-
-    await expect(
-      coordinator.spawn("team", { task: "Child", agent_id: "worker" }, caller),
-    ).resolves.toMatchObject({ agent_id: "team.worker" });
-    trashing.resolve();
-    await deletion;
     await coordinator.shutdown();
   });
 

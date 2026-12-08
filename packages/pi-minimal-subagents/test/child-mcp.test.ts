@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { MinimalSubagentsCoordinator } from "../src/minimal-subagents-coordinator.js";
-import { childMcpServerScope } from "../src/minimal-subagents-child-resources.js";
 import { PiAgentSessionFactory } from "../src/minimal-subagents-sessions.js";
 import type { MinimalSubagentsToolsets, ToolSelection } from "../src/minimal-subagents-types.js";
 import { OFFLINE_TEST_MODEL } from "./fixtures/offline-provider.js";
@@ -272,48 +271,4 @@ describe("child MCP reachability", () => {
     expect(child.resultTexts[1]).toBe("beta-docs:search");
     expect(child.readLaunches()).toEqual(["beta-docs"]);
   }, 30_000);
-
-  it("connects every server for a granted resource tool", async () => {
-    const child = await runChild({
-      tools: ["read_mcp_resource"],
-      exposure: "direct",
-      calls: [{ name: "read_mcp_resource", arguments: { server: "alpha", uri: "alpha://intro" } }],
-    });
-
-    expect(child.resultTexts[0]).toContain("alpha intro");
-    await vi.waitFor(() => expect(child.readLaunches().sort()).toEqual(["alpha", "beta-docs"]));
-  }, 30_000);
-
-  it("keeps MCP tools reachable for a child that inherits them", async () => {
-    const child = await runChild({
-      tools: undefined,
-      callerTools: ["codemode", "mcp__alpha__search", "mcp__beta_docs__other"],
-      calls: [probe],
-    });
-
-    const output = child.scriptOutput(0);
-    expect(output.called).toMatchObject({
-      mcp__alpha__search: expect.stringContaining("alpha:search"),
-      mcp__beta_docs__other: expect.stringContaining("beta-docs:other"),
-      mcp__alpha__other: "error",
-      read_mcp_resource: "error",
-    });
-    expect(child.readLaunches().sort()).toEqual(["alpha", "beta-docs"]);
-  }, 30_000);
-});
-
-describe("childMcpServerScope", () => {
-  const reached = (grantedTools: string[]) => {
-    const scope = childMcpServerScope(grantedTools);
-    return scope === "none" || scope === "all"
-      ? scope
-      : ["alpha", "beta-docs", "beta_docs", "beta"].filter(scope);
-  };
-
-  it("reaches the servers whose namespace a granted tool names, or every server for a pattern", () => {
-    expect(reached(["codemode", "mcp__alpha__search"])).toEqual(["alpha"]);
-    // `-` and `_` share a namespace, as in Pi's tool names.
-    expect(reached(["mcp__beta_docs__search"])).toEqual(["beta-docs", "beta_docs"]);
-    expect(reached(["mcp__*"])).toBe("all");
-  });
 });

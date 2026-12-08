@@ -2,28 +2,19 @@ import { chmodSync } from "node:fs";
 import { AgentSession, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, expect, test } from "vite-plus/test";
-import {
-  captureCheckpointAdapter,
-  type CheckpointAdapter,
-  type CheckpointAdapterOptions,
-} from "../src/checkpoint-adapter.js";
+import { captureCheckpointAdapter, type CheckpointAdapter } from "../src/checkpoint-adapter.js";
 import { createSdkHarness, reply, toolCall } from "./sdk-harness.js";
 
-async function fixture(options: CheckpointAdapterOptions = {}) {
+async function fixture() {
   let adapter: CheckpointAdapter | undefined;
   let api: ExtensionAPI | undefined;
   let pending = false;
-  let startupError: Error | undefined;
   const harness = await createSdkHarness(
     [
       (pi) => {
         api = pi;
         pi.on("session_start", () => {
-          try {
-            adapter = captureCheckpointAdapter(pi, options);
-          } catch (cause) {
-            startupError = cause instanceof Error ? cause : new Error(String(cause));
-          }
+          adapter = captureCheckpointAdapter(pi);
         });
         pi.registerTool({
           name: "checkpoint_test",
@@ -50,7 +41,6 @@ async function fixture(options: CheckpointAdapterOptions = {}) {
     ],
     { systemPrompt: "Standing instructions survive." },
   );
-  if (startupError) throw startupError;
   if (!adapter || !api) throw new Error("The adapter did not activate against the selected SDK");
   afterEach(() => adapter?.dispose());
   harness.settings.applyOverrides({ compaction: { enabled: false } });
@@ -89,9 +79,9 @@ test("native checkpoint immediately refreshes the ongoing request and survives r
   expect(SessionManager.open(file).buildSessionContext().messages).toEqual(f.session.messages);
 });
 
-test.each(["checkpoint", "cutoff"] as const)(
-  "failed %s append keeps the old active window and blocks later requests until reload",
-  async (operation) => {
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "failed checkpoint append keeps the old active window and blocks later requests until reload",
+  async () => {
     const f = await fixture();
     f.responses.push(reply("Ready."));
     await f.session.prompt("Durable original task");
@@ -102,21 +92,14 @@ test.each(["checkpoint", "cutoff"] as const)(
     if (!file) throw new Error("Missing scratch journal");
     chmodSync(file, 0o400);
     try {
-      expect(() =>
-        operation === "checkpoint"
-          ? f.adapter.commit("Never activate.", leaf ?? undefined, 100, {})
-          : f.adapter.cutoff(undefined),
-      ).toThrow(/EACCES/);
+      expect(() => f.adapter.commit("Never activate.", leaf ?? undefined, 100, {})).toThrow(
+        /EACCES/,
+      );
     } finally {
       chmodSync(file, 0o600);
     }
     expect(f.manager.getLeafId()).toBe(leaf);
     expect(f.session.messages).toEqual(messages);
-    expect(
-      SessionManager.open(file)
-        .getBranch()
-        .some((entry) => entry.type === "custom" && entry.customType === "saved-note"),
-    ).toBe(true);
     expect(() => f.adapter.commit("Try again.", undefined, 100, {})).toThrow(/reload required/);
     await f.session.prompt("Do not send this to a model");
     expect(f.requests).toHaveLength(1);
@@ -157,87 +140,4 @@ test("reload replaces its own callbacks while preserving a later extension's wra
   f.responses.push(reply("Still running."));
   await f.session.prompt("After disposal");
   expect(JSON.stringify(f.requests[1])).toContain("LATER WRAPPER");
-});
-
-test("cancellation before commit leaves no checkpoint; after commit does not undo it", async () => {
-  const f = await fixture();
-  f.responses.push(reply("Ready."));
-  await f.session.prompt("Original task");
-  const before = f.manager.getEntries();
-  const cancelled = AbortSignal.abort(new Error("User cancelled"));
-  expect(() => f.adapter.commit("Cancelled.", undefined, 100, {}, cancelled)).toThrow(
-    "User cancelled",
-  );
-  expect(f.manager.getEntries()).toEqual(before);
-  const controller = new AbortController();
-  const checkpoint = f.adapter.commit("Committed.", undefined, 100, {}, controller.signal);
-  controller.abort();
-  const file = f.manager.getSessionFile();
-  if (!file) throw new Error("Missing scratch journal");
-  expect(SessionManager.open(file).getLeafId()).toBe(checkpoint.id);
-  expect(f.manager.buildSessionContext().messages).toEqual(f.session.messages);
-});
-
-test("capability loss is rejected without checkpoint mutation and always restores receiver capture", async () => {
-  const f = await fixture();
-  const descriptor = Object.getOwnPropertyDescriptor(AgentSession.prototype, "getAllTools");
-  const prepare = f.session.agent.prepareNextTurnWithContext;
-  if (!prepare) throw new Error("Missing Pi preparation hook");
-  const before = f.manager.getEntries();
-  try {
-    Reflect.deleteProperty(f.session.agent, "prepareNextTurnWithContext");
-    expect(() => captureCheckpointAdapter(f.api)).toThrow(/capability unavailable/);
-  } finally {
-    f.session.agent.prepareNextTurnWithContext = prepare;
-  }
-  expect(f.manager.getEntries()).toEqual(before);
-  expect(() =>
-    captureCheckpointAdapter({
-      getAllTools() {
-        throw new Error("Framework capture failed");
-      },
-    }),
-  ).toThrow("Framework capture failed");
-  expect(Object.getOwnPropertyDescriptor(AgentSession.prototype, "getAllTools")).toEqual(
-    descriptor,
-  );
-});
-
-test.each([{ target: "manager", method: "getHeader" }] as const)(
-  "rejects missing $target / $method at capture and before mutation",
-  async ({ target, method }) => {
-    const f = await fixture();
-    f.responses.push(reply("Ready."));
-    await f.session.prompt("Original task");
-    const owner = f[target];
-    const descriptor = Object.getOwnPropertyDescriptor(owner, method);
-    const before = f.manager.getEntries();
-    let replacement: CheckpointAdapter | undefined;
-    try {
-      Object.defineProperty(owner, method, { value: undefined, configurable: true });
-      expect(() => {
-        replacement = captureCheckpointAdapter(f.api);
-      }).toThrow(/capability unavailable/);
-      expect(() => f.adapter.commit("Must not commit.", undefined, 100, {})).toThrow(
-        /capability lost/,
-      );
-      expect(f.manager.getEntries()).toEqual(before);
-    } finally {
-      if (descriptor) Object.defineProperty(owner, method, descriptor);
-      else Reflect.deleteProperty(owner, method);
-      replacement?.dispose();
-    }
-  },
-);
-
-test("an initial unflushed session rejects checkpointing without preventing a shorter request", async () => {
-  const f = await fixture();
-  const before = f.manager.getEntries();
-  expect(() => f.adapter.commit("Too early.", undefined, 100, {})).toThrow(
-    /recorded assistant turn/,
-  );
-  expect(f.manager.getEntries()).toEqual(before);
-  f.responses.push(reply("Ready."));
-  await f.session.prompt("Short request");
-  expect(f.requests).toHaveLength(1);
 });

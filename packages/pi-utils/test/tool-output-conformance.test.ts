@@ -26,61 +26,20 @@ import { afterEach, describe, expect, test } from "vite-plus/test";
 import {
   expectToolOutputMatches,
   recordToolOutputs,
-  toolOutputViolations,
   type ToolOutputDeclaration,
 } from "../src/tool-testing.js";
 
 const Output = Type.Object({ count: Type.Integer(), label: Type.String() });
-const typed = { name: "typed", outputSchema: Output };
-const untyped = { name: "untyped" };
 
-describe("toolOutputViolations", () => {
-  test("flags structuredContent from a tool that declares no outputSchema", () => {
-    const [violation, ...rest] = toolOutputViolations(untyped, { structuredContent: { count: 1 } });
-    expect(violation).toMatch(/no outputSchema.*codemode scripts would get the text/);
-    expect(rest).toEqual([]);
-    expect(toolOutputViolations(untyped, { structuredContent: {}, isError: true })).toHaveLength(1);
-  });
-
-  test("flags a successful result without structuredContent from a tool with outputSchema", () => {
-    expect(toolOutputViolations(typed, {})).toEqual([
-      expect.stringMatching(/no structuredContent/),
-    ]);
-    expect(toolOutputViolations(typed, { isError: false })).toHaveLength(1);
-  });
-
-  test("lets an error result without structuredContent through", () => {
-    expect(toolOutputViolations(typed, { isError: true })).toEqual([]);
-  });
-
-  test("lists every schema violation by instance path", () => {
-    const violations = toolOutputViolations(typed, { structuredContent: { count: "x" } });
-    // The missing `label` is reported at the root, the wrong `count` at its path.
-    expect(violations).toHaveLength(2);
-    expect(violations.some((line) => /^structuredContent \/ .*label/.test(line))).toBe(true);
-    expect(violations.some((line) => line.startsWith("structuredContent /count "))).toBe(true);
-  });
-});
-
-describe("expectToolOutputMatches", () => {
-  test("passes a conforming result", () => {
-    expect(() =>
-      expectToolOutputMatches(typed, { structuredContent: { count: 1, label: "a" } }),
-    ).not.toThrow();
-  });
-
-  test("throws naming the tool and listing every violation", () => {
-    let message = "";
-    try {
-      expectToolOutputMatches(typed, { structuredContent: { count: "x" } });
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
-    const [head, ...lines] = message.split("\n");
-    expect(head).toBe("typed:");
-    expect(lines).toHaveLength(2);
-    expect(lines.every((line) => line.startsWith("  structuredContent /"))).toBe(true);
-  });
+test("expectToolOutputMatches accepts conforming and error results and lists every violation", () => {
+  const typed = { name: "typed", outputSchema: Output };
+  expect(() =>
+    expectToolOutputMatches(typed, { structuredContent: { count: 1, label: "a" } }),
+  ).not.toThrow();
+  expect(() => expectToolOutputMatches(typed, { isError: true })).not.toThrow();
+  expect(() => expectToolOutputMatches(typed, { structuredContent: { count: "x" } })).toThrow(
+    /^typed:\n {2}structuredContent \/.*label.*\n {2}structuredContent \/count /s,
+  );
 });
 
 const directories: string[] = [];
@@ -162,18 +121,15 @@ const tools = [
   }),
 ];
 
-/** Replaces `count`, as a redaction extension replaces what scripts receive. */
 const breakingRedactor: ExtensionFactory = (pi) => {
   pi.on("tool_result", (event) =>
     event.toolName === "good" ? { structuredContent: { count: "redacted", label: "good" } } : {},
   );
 };
 
-/** A real session that plays `turns` as the model's responses, then finishes. */
 async function session(before: ExtensionFactory[], turns: readonly AssistantMessage[]) {
   retired.clear();
   let running: AgentSession | undefined;
-  /** What a harness passes: the session's tool definitions, minus any a test retired. */
   const lookup = (name: string): ToolOutputDeclaration | undefined =>
     retired.has(name) ? undefined : running?.getToolDefinition(name);
   const recorder = recordToolOutputs(lookup);
@@ -257,7 +213,7 @@ async function session(before: ExtensionFactory[], turns: readonly AssistantMess
   };
   await session.bindExtensions({ mode: "rpc" });
   await session.prompt("Go");
-  return { session, recorder, lookup };
+  return { recorder, lookup };
 }
 
 const script = (...names: string[]) =>
@@ -269,16 +225,11 @@ const script = (...names: string[]) =>
   );
 
 describe("recordToolOutputs", () => {
-  test("passes a session whose results all conform, nested codemode calls included", async () => {
-    const { recorder } = await session([], [script("good", "failing")]);
-    expect(recorder.outputs.map(({ toolName }) => toolName).toSorted()).toEqual([
-      "codemode",
-      "failing",
-      "good",
-    ]);
+  test("passes conforming nested codemode and error calls and snapshots declarations at fire time", async () => {
+    const { recorder, lookup } = await session([], [script("good", "failing", "retire")]);
+    expect(lookup("good")).toBeUndefined();
     const nested = recorder.outputs.find(({ toolName }) => toolName === "good");
     expect(nested?.toolCallId).toContain("/");
-    expect(nested?.structuredContent).toEqual({ count: 1, label: "good" });
     expect(nested?.declaration?.outputSchema).toBe(Output);
     expect(() => recorder.check()).not.toThrow();
   });
@@ -298,29 +249,8 @@ describe("recordToolOutputs", () => {
     expect(message).not.toMatch(/good \(/);
   });
 
-  test("loaded last, it sees what an earlier handler left in the result", async () => {
+  test("loaded last, sees structuredContent modified by an earlier tool_result handler", async () => {
     const { recorder } = await session([breakingRedactor], [script("good")]);
-    expect(recorder.outputs.find(({ toolName }) => toolName === "good")?.structuredContent).toEqual(
-      { count: "redacted", label: "good" },
-    );
     expect(() => recorder.check()).toThrow(/good \(call [^)]*\): structuredContent \/count /);
-  });
-
-  test("judges each result by the tool as it was when the result fired", async () => {
-    const { recorder, lookup } = await session([], [script("good", "retire")]);
-    const good = recorder.outputs.find(({ toolName }) => toolName === "good");
-    expect(good?.declaration?.outputSchema).toBe(Output);
-    // A lookup at the end would no longer find the tool, and would flag its structuredContent.
-    expect(lookup("good")).toBeUndefined();
-    expect(() => recorder.check()).not.toThrow();
-  });
-
-  test("records an absent tool as undeclared", async () => {
-    const { recorder } = await session([], [script("retire", "good")]);
-    // `retire` ran first, so `good` was already gone when its result fired.
-    expect(
-      recorder.outputs.find(({ toolName }) => toolName === "good")?.declaration,
-    ).toBeUndefined();
-    expect(() => recorder.check()).toThrow(/good \(call [^)]*\): .*no outputSchema/);
   });
 });

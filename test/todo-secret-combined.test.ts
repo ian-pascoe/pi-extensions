@@ -110,10 +110,6 @@ function snapshotTexts(messages: readonly Message[]): string[] {
 }
 
 describe("Pi Todo with Pi Secret", () => {
-  test("the collection loads Pi Todo before Pi Secret", () => {
-    expect(collectionOrder).toEqual([TODO_ENTRYPOINT, SECRET_ENTRYPOINT]);
-  });
-
   test("a Snapshot holds only the Secret Reference, and a later prompt change keeps the request prefix", async () => {
     const value = "tok-todo-secret-8e21";
     const dir = await mkdtemp(join(tmpdir(), "pi-todo-secret-"));

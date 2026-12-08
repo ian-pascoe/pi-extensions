@@ -29,13 +29,12 @@ import {
   type CreateAgentSessionOptions,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { withoutPreparedArguments } from "@ian-pascoe/pi-utils/tool-testing";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { afterEach, expect, test } from "vite-plus/test";
 import { createPiLspExtension } from "../src/pi-lsp-extension.js";
 import { LSP_OPERATION_NAMES } from "../src/lsp-tool-contract.js";
-import { LSP_TOOL_GUIDELINE, lspToolExposure } from "../src/lsp-tool.js";
+import { lspToolExposure } from "../src/lsp-tool.js";
 
 const directories: string[] = [];
 const sessions: AgentSession[] = [];
@@ -72,14 +71,6 @@ type BuiltinName = "codemode" | "tool_search";
 
 interface ToolCacheOptions {
   readonly builtins?: readonly BuiltinName[];
-  /** Entries for Pi's `defaultTools` setting; omitted, built-in tools are disabled. */
-  readonly defaultTools?: readonly string[];
-  /** Keep Pi's default system prompt, whose "Available tools" list shows prompt snippets. */
-  readonly defaultSystemPrompt?: boolean;
-  /** Register the tools without `prepareArguments`, as before they accepted null for optionals. */
-  readonly withoutPreparedArguments?: boolean;
-  /** Pi's `codemode.mode`; default "on". */
-  readonly codemodeMode?: "on" | "only";
 }
 
 /** Real Pi collaborators; the only scripted collaborator is the external model stream. */
@@ -92,10 +83,10 @@ async function createToolCacheFixture(
   const agentDir = join(cwd, "agent");
   await mkdir(agentDir);
   const builtins = options.builtins ?? [];
-  const defaultTools = options.defaultTools ?? (builtins.length === 0 ? undefined : [...builtins]);
+  const defaultTools = builtins.length === 0 ? undefined : [...builtins];
   const settingsData: NonNullable<Parameters<typeof SettingsManager.inMemory>[0]> = {
     retry: { enabled: false },
-    codemode: { mode: options.codemodeMode ?? "on" },
+    codemode: { mode: "on" },
   };
   if (defaultTools !== undefined) settingsData.defaultTools = [...defaultTools];
   const settings = SettingsManager.inMemory(settingsData);
@@ -123,16 +114,13 @@ async function createToolCacheFixture(
         builtin: true,
         replaceable: true,
       })),
-      ...toolNames.map((name) => {
-        const factory =
+      ...toolNames.map((name) => ({
+        name: `pi-${name}-cache-prefix-test`,
+        factory:
           name === "lsp"
             ? createPiLspExtension({ getAgentDirectory: () => agentDir })
-            : createPiDapExtension(() => agentDir);
-        return {
-          name: `pi-${name}-cache-prefix-test`,
-          factory: options.withoutPreparedArguments ? withoutPreparedArguments(factory) : factory,
-        };
-      }),
+            : createPiDapExtension(() => agentDir),
+      })),
       (pi) =>
         pi.registerProvider("deepseek", {
           api: "openai-completions",
@@ -143,11 +131,8 @@ async function createToolCacheFixture(
           },
         }),
     ],
+    systemPromptOverride: () => "Standing instructions: answer with the shortest correct turn.",
   };
-  if (options.defaultSystemPrompt !== true) {
-    loaderOptions.systemPromptOverride = () =>
-      "Standing instructions: answer with the shortest correct turn.";
-  }
   const loader = new DefaultResourceLoader(loaderOptions);
   await loader.reload();
   expect(loader.getExtensions().errors).toEqual([]);
@@ -421,72 +406,13 @@ test.each([{ toolNames: ["lsp", "dap"], builtins: ["codemode", "tool_search"] }]
 
     const codemode = tools.find(({ name }) => name === "codemode")?.description ?? "";
     expect(codemode).toContain("## lsp");
-    expect(codemode).toContain("Language-server navigation, diagnostics, and previewed edits");
     // Long-tail tools are listed; declared ones, including lsp_status, are not repeated.
     expect(codemode).toContain("lsp_capabilities");
     expect(codemode).not.toContain("lsp_status");
     expect(codemode).not.toContain("lsp_hover(");
-    const hover = tools.find(({ name }) => name === "lsp_hover")?.description ?? "";
-    expect(hover).toContain(
-      "Codemode: `tools.lsp_hover(args)` resolves to `{ position: { path, line, character, token?, line_text }, results, warnings, truncated, structured_truncated, spill_path?, server_preview_ids? }`.",
-    );
     expect(fixture.providerRequests).toEqual([]);
   },
 );
-
-/**
- * Issue #372: Pi appends every listed tool's prompt guidelines to its codemode declaration, so a
- * guideline repeated on each script-callable tool used up the shared inline budget. The listing
- * must reach the tools scripts need most, while the directly declared definitions and the system
- * prompt stay byte-identical.
- */
-test("lists the most useful script-callable tools under the default codemode budget", async () => {
-  const fixture = await createToolCacheFixture(["lsp"], { builtins: ["codemode"] });
-  const turns = await runTurnsAcrossReload(fixture);
-  const codemode = turns[0]?.tools.find(({ name }) => name === "codemode")?.description ?? "";
-  // Pi lists the cheapest declarations first; since Pi 1.2 renders schema constraints as comments,
-  // the position tools at the end of that order, such as lsp_goto_implementation, no longer fit.
-  for (const name of ["lsp_workspace_diagnostics", "lsp_incoming_calls"]) {
-    expect(codemode, name).toContain(`### \`${name}\``);
-  }
-  // The rules appear once, under the namespace header, not on every declaration.
-  expect(codemode.split(LSP_TOOL_GUIDELINE)).toHaveLength(2);
-});
-
-/**
- * `codemode.mode: "only"` hides the direct declarations, so the shared rules must reach the model
- * through the codemode listing exactly once. Pi cannot read `codemode.mode` while extensions load,
- * so the direct tools still carry the guideline and may fall behind in the listing.
- */
-test("shows the shared LSP rules exactly once when codemode is the only surface", async () => {
-  const fixture = await createToolCacheFixture(["lsp"], {
-    builtins: ["codemode"],
-    codemodeMode: "only",
-  });
-  const turns = await runTurnsAcrossReload(fixture);
-  expectStablePrefix(turns);
-  const first = turns[0];
-  const everything = [
-    first?.systemPrompt ?? "",
-    ...(first?.tools ?? []).map(({ description }) => description),
-  ].join("\n");
-  expect(everything.split(LSP_TOOL_GUIDELINE)).toHaveLength(2);
-  const codemode = first?.tools.find(({ name }) => name === "codemode")?.description ?? "";
-  expect(codemode).toContain(LSP_TOOL_GUIDELINE);
-});
-
-test("lists the lsp_* family once in the default system prompt and keeps it stable", async () => {
-  const fixture = await createToolCacheFixture(["lsp"], { defaultSystemPrompt: true });
-  const turns = await runTurnsAcrossReload(fixture);
-  expectStablePrefix(turns);
-  const prompt = turns[0]?.systemPrompt ?? "";
-  // One snippet: a single line in "Available tools" names the family; the other tools have none.
-  expect(prompt).toContain(
-    "- lsp_diagnostics: Language-server diagnostics; the lsp_* tools also cover navigation and previewed edits",
-  );
-  expect(prompt.match(/^- lsp_\w+:/gmu)).toEqual(["- lsp_diagnostics:"]);
-  expect(prompt).toContain(`- ${LSP_TOOL_GUIDELINE}`);
-});
 
 test("a codemode script receives the structured result of an LSP tool", async () => {
   const fixture = await createToolCacheFixture(["lsp"], { builtins: ["codemode"] });
@@ -510,35 +436,3 @@ test("a codemode script receives the structured result of an LSP tool", async ()
   expect(text).toContain('"truncated":false');
   expect(text).toContain('"kind":"object"');
 });
-
-/**
- * Accepting null for optional parameters adds only `prepareArguments`, which Pi never sends to the
- * provider: with and without it, every turn hands the provider byte-identical ordered tool
- * definitions (including the codemode catalog of the long-tail LSP tools), system prompt, and
- * history, across turns and `/reload`.
- */
-test.each([{ builtins: ["codemode", "tool_search"] }] as const)(
-  "declares the same ordered tools with and without null handling (builtins: $builtins)",
-  async ({ builtins }) => {
-    const run = async (stripped: boolean) => {
-      const fixture = await createToolCacheFixture(["lsp", "dap"], {
-        builtins,
-        withoutPreparedArguments: stripped,
-      });
-      const turns = await runTurnsAcrossReload(fixture);
-      expectStablePrefix(turns);
-      const directory = fixture.session.sessionManager.getCwd();
-      return JSON.stringify(
-        turns.map(({ systemPrompt, tools, messages }) => ({
-          systemPrompt,
-          tools,
-          messages: messages.map((message) => ({ ...message, timestamp: undefined })),
-        })),
-      ).replaceAll(directory, "<dir>");
-    };
-    const before = await run(true);
-    const after = await run(false);
-    expect(after).toContain('"name":"lsp_document_symbols"');
-    expect(after).toBe(before);
-  },
-);

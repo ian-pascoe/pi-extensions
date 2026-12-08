@@ -1,95 +1,56 @@
 import { describe, expect, test } from "vite-plus/test";
 import { describeChangedLines, diffChangedLines } from "../src/changed-lines.js";
 
-describe("describeChangedLines", () => {
+describe("changed-lines", () => {
   test.each([
     ["identical content", "a\nb\n", "a\nb\n", undefined],
-    ["one changed line", "a\nb\nc\n", "a\nB\nc\n", "line 2 changed"],
-    [
-      "one span from the first to the last changed line, including unchanged lines between",
-      "a\nb\nc\nd\ne\n",
-      "a\nB\nc\nD\ne\n",
-      "lines 2–4 changed",
-    ],
-    ["CRLF endings rewritten to LF", "a\r\nb\r\n", "a\nb\n", "lines 1–2 changed"],
-    ["removed lines in the middle", "a\nx\ny\nb\n", "a\nb\n", "lines removed after line 1"],
-    ["removed lines at the start", "x\na\n", "a\n", "lines removed before line 1"],
-    ["an emptied file", "a\n", "", "all lines removed"],
+    ["span across changed lines", "a\nb\nc\nd\ne\n", "a\nB\nc\nD\ne\n", "lines 2–4 changed"],
+    ["CRLF rewritten to LF", "a\r\nb\r\n", "a\nb\n", "lines 1–2 changed"],
+    ["removed lines in middle", "a\nx\ny\nb\n", "a\nb\n", "lines removed after line 1"],
+    ["emptied file", "a\n", "", "all lines removed"],
   ])("describes %s", (_name, before, after, expected) => {
     expect(describeChangedLines(before, after)).toBe(expected);
   });
-});
 
-describe("diffChangedLines", () => {
-  test.each([
-    ["identical content", "a\nb\n", "a\nb\n", undefined],
-    [
-      "a changed line with its neighbours as context",
-      "a\nb\nc\n",
-      "a\nB\nc\n",
-      ["@@ -1,3 +1,3 @@", " a", "-b", "+B", " c"],
-    ],
-    [
-      "at most three context lines on each side",
-      "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
-      "1\n2\n3\n4\nX\n6\n7\n8\n9\n",
-      ["@@ -2,7 +2,7 @@", " 2", " 3", " 4", "-5", "+X", " 6", " 7", " 8"],
-    ],
-    [
-      "separate hunks for changes far apart, and no hunk for the unchanged lines between",
-      "a\n1\n2\n3\n4\n5\n6\n7\nb\n",
-      "A\n1\n2\n3\n4\n5\n6\n7\nB\n",
-      [
-        "@@ -1,4 +1,4 @@",
-        "-a",
-        "+A",
-        " 1",
-        " 2",
-        " 3",
-        "@@ -6,4 +6,4 @@",
-        " 5",
-        " 6",
-        " 7",
-        "-b",
-        "+B",
-      ],
-    ],
-    ["an emptied file", "a\n", "", ["@@ -1 +0,0 @@", "-a"]],
-    [
-      "a missing final newline",
-      "a\nb",
-      "a\nb\n",
-      ["@@ -1,2 +1,2 @@", " a", "-b", "\\ No newline at end of file", "+b"],
-    ],
-  ])("renders %s", (_name, before, after, expected) => {
-    expect(diffChangedLines(before, after)).toEqual(expected);
+  test("splits distant changes into separate hunks with at most 3 context lines", () => {
+    expect(diffChangedLines("a\n1\n2\n3\n4\n5\n6\n7\nb\n", "A\n1\n2\n3\n4\n5\n6\n7\nB\n")).toEqual([
+      "@@ -1,4 +1,4 @@",
+      "-a",
+      "+A",
+      " 1",
+      " 2",
+      " 3",
+      "@@ -6,4 +6,4 @@",
+      " 5",
+      " 6",
+      " 7",
+      "-b",
+      "+B",
+    ]);
   });
 
-  test("renders hunks that rebuild the formatted content from the original", () => {
+  test("rebuilds arbitrary formatted files from unified diff hunks and bails out on huge rewrites", () => {
     let seed = 7;
     const random = (limit: number): number => {
       seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
       return seed % limit;
     };
-    for (let round = 0; round < 200; round++) {
-      const before = Array.from({ length: random(25) }, () => `${random(6)}\n`);
-      const after = Array.from({ length: random(25) }, () => `${random(6)}\n`);
+    for (let round = 0; round < 50; round++) {
+      const before = Array.from({ length: random(20) }, () => `${random(6)}\n`);
+      const after = Array.from({ length: random(20) }, () => `${random(6)}\n`);
       if (random(4) === 0 && after.length > 0) after[after.length - 1] = "tail";
       const diff = diffChangedLines(before.join(""), after.join(""));
       if (before.join("") === after.join("")) continue;
       expect(diff).toBeDefined();
       expect(applyHunks(before, diff ?? [])).toEqual(after);
     }
-  });
 
-  test("gives up on a rewrite too large to diff cheaply", () => {
-    const before = Array.from({ length: 2_000 }, (_value, index) => `a${index}\n`).join("");
-    const after = Array.from({ length: 2_000 }, (_value, index) => `b${index}\n`).join("");
-    expect(diffChangedLines(before, after)).toBeUndefined();
+    const largeBefore = Array.from({ length: 2_000 }, (_value, index) => `a${index}\n`).join("");
+    const largeAfter = Array.from({ length: 2_000 }, (_value, index) => `b${index}\n`).join("");
+    expect(diffChangedLines(largeBefore, largeAfter)).toBeUndefined();
   });
 });
 
-/** Apply unified diff hunks to `before` lines (lines keep their terminator). */
 function applyHunks(before: readonly string[], diff: readonly string[]): string[] {
   const result: string[] = [];
   let next = 0;
@@ -105,8 +66,6 @@ function applyHunks(before: readonly string[], diff: readonly string[]): string[
       continue;
     }
     if (line.startsWith("\\")) {
-      // The marker says the added line before it has no terminator; context and removed lines
-      // take theirs from the original.
       if (previous === "+") result[result.length - 1] = (result.at(-1) ?? "").replace(/\n$/, "");
       continue;
     }

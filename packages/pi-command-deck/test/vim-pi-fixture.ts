@@ -97,5 +97,4 @@ export function createVimEditor(
 
 export const ESC = "\x1b";
 export const ENTER = "\r";
-export const BACKSPACE = "\x7f";
 export const CTRL_R = "\x12";

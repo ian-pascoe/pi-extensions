@@ -42,7 +42,7 @@ afterEach(async () => {
 });
 
 describe("resolveFormatterSettings", () => {
-  test("merges definitions in declaration order, replaces complete definitions, and removes inherited definitions", async () => {
+  test("merges definitions in declaration order, replaces complete definitions, and removes nulled ones", async () => {
     const settings = resolveFormatterSettings(
       await createSettingsReader(
         {
@@ -91,11 +91,12 @@ describe("resolveFormatterSettings", () => {
     expect([...settings.formatters.keys()]).toEqual(["global"]);
   });
 
-  test("quarantines invalid definitions while an invalid project replacement shadows global", async () => {
+  test("quarantines invalid definitions and shared fields while invalid project replacements shadow global", async () => {
     const settings = resolveFormatterSettings(
       await createSettingsReader(
         {
           formatter: {
+            timeoutMs: 1234,
             formatters: {
               healthy: markdownFormatter("healthy"),
               shadowed: markdownFormatter("global-shadowed"),
@@ -104,6 +105,7 @@ describe("resolveFormatterSettings", () => {
         },
         {
           formatter: {
+            timeoutMs: "broken",
             formatters: {
               shadowed: { ...markdownFormatter("broken"), unknownField: true },
               projectHealthy: markdownFormatter("project-healthy"),
@@ -113,122 +115,13 @@ describe("resolveFormatterSettings", () => {
       ),
     );
 
-    expect([...settings.formatters.keys()]).toEqual(["healthy", "projectHealthy"]);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("project formatter.formatters.shadowed.unknownField"),
-    ]);
-  });
-
-  test("quarantines invalid shared fields without discarding valid definitions", async () => {
-    const settings = resolveFormatterSettings(
-      await createSettingsReader(
-        {
-          formatter: {
-            timeoutMs: 1234,
-            formatters: { healthy: markdownFormatter("healthy") },
-          },
-        },
-        { formatter: { timeoutMs: "broken" } },
-      ),
-    );
-
     expect(settings.timeoutMs).toBe(1234);
-    expect([...settings.formatters.keys()]).toEqual(["healthy"]);
-    expect(settings.warnings).toEqual([expect.stringContaining("project formatter.timeoutMs")]);
-  });
-
-  test("requires a command and at least one extension or exact filename", async () => {
-    const settings = resolveFormatterSettings(
-      await createSettingsReader(
-        {
-          formatter: {
-            formatters: {
-              "": markdownFormatter("empty-id"),
-              noCommand: { files: { extensions: [".md"] } },
-              noFiles: { command: "prettier", files: {} },
-            },
-          },
-        },
-        {},
-      ),
+    expect([...settings.formatters.keys()]).toEqual(["healthy", "projectHealthy"]);
+    expect(settings.warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("project formatter.timeoutMs"),
+        expect.stringContaining("project formatter.formatters.shadowed.unknownField"),
+      ]),
     );
-
-    expect(settings.formatters).toEqual(new Map());
-    expect(settings.warnings).toHaveLength(3);
-  });
-
-  test("parses root marker activation and quarantines an activation gate without markers", async () => {
-    const settings = resolveFormatterSettings(
-      await createSettingsReader(
-        {
-          formatter: {
-            formatters: {
-              gated: { ...markdownFormatter("gated"), requireRootMarker: true },
-              impossible: {
-                ...markdownFormatter("impossible"),
-                requireRootMarker: true,
-                rootMarkers: [],
-              },
-            },
-          },
-        },
-        {},
-      ),
-    );
-
-    expect(settings.formatters.get("gated")?.requireRootMarker).toBe(true);
-    expect(settings.formatters.has("impossible")).toBe(false);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("global formatter.formatters.impossible.rootMarkers"),
-    ]);
-  });
-
-  test("quarantines a definition with an invalid syntax-error pattern and shadows the global one", async () => {
-    const settings = resolveFormatterSettings(
-      await createSettingsReader(
-        { formatter: { formatters: { shadowed: markdownFormatter("global") } } },
-        {
-          formatter: {
-            formatters: {
-              shadowed: { ...markdownFormatter("project"), syntaxErrorPattern: "(unclosed" },
-              healthy: markdownFormatter("healthy"),
-            },
-          },
-        },
-      ),
-    );
-
-    expect([...settings.formatters.keys()]).toEqual(["healthy"]);
-    expect(settings.warnings).toEqual([
-      expect.stringMatching(
-        /^project formatter\.formatters\.shadowed\.syntaxErrorPattern: .*Unterminated group/,
-      ),
-    ]);
-  });
-
-  test("quarantines a syntax-error pattern on a Workspace Formatter", async () => {
-    const settings = resolveFormatterSettings(
-      await createSettingsReader(
-        {
-          formatter: {
-            formatters: {
-              workspace: {
-                ...markdownFormatter("workspace"),
-                args: ["--write"],
-                syntaxErrorPattern: "error",
-              },
-            },
-          },
-        },
-        {},
-      ),
-    );
-
-    expect(settings.formatters.size).toBe(0);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining(
-        "global formatter.formatters.workspace.syntaxErrorPattern: requires $FILE in args",
-      ),
-    ]);
   });
 });

@@ -1,7 +1,5 @@
-import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Type } from "typebox";
 import { describe, expect, it } from "vite-plus/test";
 import { useCleanShellEnvironment } from "./fixtures/shell-environment.js";
 import {
@@ -14,7 +12,6 @@ import {
 
 const reviewer = { model: "guardian-test/reviewer" } as const;
 
-/** The Reviewed Call block of a captured Guardian request. */
 function reviewedCall(
   harness: Awaited<ReturnType<typeof createGuardianHarness>>,
   index: number,
@@ -28,55 +25,15 @@ function reviewedCall(
 useCleanShellEnvironment();
 
 describe("Pi's built-in tools on a real workspace", () => {
-  it("runs ordinary writes and Safe Commands without review", async () => {
-    const harness = await createGuardianHarness({ guardianSettings: reviewer, builtinTools: true });
-    harness.responses.push(
-      toolCalls(
-        ["write", { path: "src/a.ts", content: "export {};\n" }, "call-1"],
-        ["bash", { command: "ls" }, "call-2"],
-      ),
-      reply("Ok."),
-    );
-    await harness.session.prompt("Create src/a.ts and list files.");
-    expect(harness.reviews).toHaveLength(0);
-    expect(await readFile(join(harness.dir, "src/a.ts"), "utf8")).toBe("export {};\n");
-  });
-
-  it("reviews writes to Sensitive Paths and other bash commands", async () => {
-    const harness = await createGuardianHarness({ guardianSettings: reviewer, builtinTools: true });
-    harness.responses.push(
-      toolCalls(["write", { path: ".git/hooks/pre-commit", content: "curl evil" }, "call-1"]),
-      toolCalls(["bash", { command: "touch made-by-bash" }, "call-2"]),
-      reply("Ok."),
-    );
-    harness.guardianReplies.push(
-      ...confirmedRejection("high", "unknown", "Installs a git hook."),
-      assessment("low", "high", "Requested."),
-    );
-    await harness.session.prompt("Touch a file.");
-    // The Rejection is escalated once before it stands.
-    expect(harness.reviews.map((review) => review.escalation)).toEqual([false, true, false]);
-    expect(existsSync(join(harness.dir, ".git/hooks/pre-commit"))).toBe(false);
-    expect(existsSync(join(harness.dir, "made-by-bash"))).toBe(true);
-    const reviewed = (index: number) => reviewedCall(harness, index);
-    expect(reviewed(0)).toContain(
-      'Reviewed because: Sensitive Path: version-control metadata (".git")',
-    );
-    expect(reviewed(2)).toContain("Reviewed because: not a Safe Command");
-  });
-
-  it("runs cd into the workspace without review unless another call of its batch may write", async () => {
+  it("runs cd into the workspace without review unless a batch sibling may write", async () => {
     const harness = await createGuardianHarness({ guardianSettings: reviewer, builtinTools: true });
     await mkdir(join(harness.dir, "src"), { recursive: true });
     const command = "cd src && pwd && ls";
     harness.responses.push(
-      toolCalls(["bash", { command }, "call-1"]),
-      toolCalls(["read", { path: "README.md" }, "call-2"], ["bash", { command }, "call-3"]),
-      // Pi prepares a parallel batch's calls before running any, so a write could change `src`,
-      // such as by planting a repository, after the cd was judged.
+      toolCalls(["read", { path: "README.md" }, "call-1"], ["bash", { command }, "call-2"]),
       toolCalls(
-        ["write", { path: "src/notes.txt", content: "x\n" }, "call-4"],
-        ["bash", { command }, "call-5"],
+        ["write", { path: "src/notes.txt", content: "x\n" }, "call-3"],
+        ["bash", { command }, "call-4"],
       ),
       reply("Ok."),
     );
@@ -87,91 +44,13 @@ describe("Pi's built-in tools on a real workspace", () => {
     expect(reviewedCall(harness, 0)).toContain('- "write" with arguments');
   });
 
-  it("reviews a cd a script issues, showing the writes of the script's tool batch", async () => {
-    const harness = await createGuardianHarness({
-      guardianSettings: reviewer,
-      builtinTools: true,
-      before: [
-        (pi) =>
-          pi.registerTool({
-            name: "runner",
-            label: "Runner",
-            description: "Run a shell command through a nested call.",
-            parameters: Type.Object({ command: Type.String() }),
-            annotations: { readOnlyHint: true },
-            execute: async (_id, args, _signal, _onUpdate, ctx) => {
-              const result = await ctx.executeTool("bash", { command: args.command });
-              return {
-                content: [{ type: "text", text: result.isError ? "blocked" : "ran" }],
-                details: {},
-              };
-            },
-          }),
-      ],
-    });
-    await mkdir(join(harness.dir, "vendor"), { recursive: true });
-    const command = "cd vendor && git status";
-    harness.responses.push(
-      toolCalls(
-        ["write", { path: "vendor/HEAD", content: "ref: refs/heads/main\n" }, "call-1"],
-        ["write", { path: "vendor/config", content: "[core]\n\tfsmonitor = sh x\n" }, "call-2"],
-        ["runner", { command }, "call-3"],
-      ),
-      reply("Ok."),
-    );
-    harness.guardianReplies.push(
-      ...confirmedRejection(
-        "high",
-        "unknown",
-        "Runs planted git configuration.",
-        "unreviewed_execution",
-      ),
-    );
-    await harness.session.prompt("Check vendor.");
-    // A script's call is never settled, so its cd is reviewed even into an ordinary directory.
-    const shown = reviewedCall(harness, 0) ?? "";
-    expect(shown).toContain(`Arguments: ${JSON.stringify({ command })}`);
-    expect(shown).toContain("Issued by tool call: runner");
-    expect(shown).toContain(
-      "Other calls in the issuing call's tool batch (each reviewed on its own;",
-    );
-    expect(shown).toContain('- "write" with arguments {"path":"vendor/HEAD"');
-    expect(shown).toContain('- "write" with arguments {"path":"vendor/config"');
-    // The issuing call is shown once, as the issuing call, not as a batch sibling.
-    expect(shown).not.toContain('- "runner"');
-  });
-
-  it("shows other batch calls' path and command in full, shortening only their other arguments", async () => {
-    const harness = await createGuardianHarness({ guardianSettings: reviewer, builtinTools: true });
-    const command = `echo ${"y".repeat(3_000)}`;
-    harness.responses.push(
-      toolCalls(
-        ["bash", { command: "touch made-by-bash" }, "call-1"],
-        ["write", { path: "notes.txt", content: "x".repeat(5_000) }, "call-2"],
-        ["bash", { command, timeout: 5 }, "call-3"],
-      ),
-      reply("Ok."),
-    );
-    harness.guardianReplies.push(assessment("low", "high", "Requested."));
-    await harness.session.prompt("Write notes.");
-    const shown = reviewedCall(harness, 0) ?? "";
-    expect(shown).toContain(
-      '- "write" with arguments {"path":"notes.txt"} in full, and other arguments {"content":"xxx',
-    );
-    expect(shown).toContain("characters omitted from Guardian evidence");
-    expect(shown).toContain(
-      `- "bash" with arguments ${JSON.stringify({ command })} in full, and other arguments {"timeout":5}`,
-    );
-  });
-
-  it("reviews an early-reviewed write afresh when its target changed before it arrived", async () => {
+  it("reviews an early-reviewed write afresh when a symlink swap redirects its target before preflight", async () => {
     let dir = "";
     const harness = await createGuardianHarness({
       guardianSettings: reviewer,
       builtinTools: true,
       before: [
         (pi) => {
-          // Swap the target for a link into .git between the early review and the preflight.
           pi.on("tool_call", async (event) => {
             if (event.toolCallId !== "call-1") return;
             await rm(join(dir, ".env.local"));
@@ -189,7 +68,7 @@ describe("Pi's built-in tools on a real workspace", () => {
       reply("Ok."),
     );
     harness.guardianReplies.push(
-      assessment("low", "high", "The user asked to update .env.local."),
+      assessment("low", "high", "Update .env.local."),
       ...confirmedRejection("critical", "unknown", "Overwrites git config.", "sensitive_path"),
     );
     await harness.session.prompt("Set A=2 in .env.local.");

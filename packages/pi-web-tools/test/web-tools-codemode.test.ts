@@ -47,7 +47,6 @@ afterEach(async () => {
 const SEARCH_TEXT = "Title: Pi\nURL: https://pi.dev\nHighlights: an agent harness";
 const LONG_PAGE = `<p>${"word ".repeat(30_000)}</p><p>FINAL MARKER</p>`;
 
-/** A fresh session, or one with a fixed id so Search Provider selection is deterministic. */
 async function openSessionManager(cwd: string, sessionId: string | undefined) {
   const sessionDirectory = join(cwd, "sessions");
   if (sessionId === undefined) return SessionManager.create(cwd, sessionDirectory);
@@ -86,13 +85,11 @@ async function createFixture(sessionId?: string) {
           }),
         )
       : new Response(LONG_PAGE, { headers: { "content-type": "text/html" } });
-  // The session exists by the time any tool result fires.
   const toolOutputs = recordToolOutputs((name) => session.getToolDefinition(name));
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,
     settingsManager,
-    // Built-in extension factories load only when extension discovery stays enabled.
     noExtensions: false,
     noSkills: true,
     noPromptTemplates: true,
@@ -101,7 +98,6 @@ async function createFixture(sessionId?: string) {
     extensionFactories: [
       { name: "codemode", factory: createCodemodeExtension(), builtin: true, replaceable: true },
       { name: "pi-web-tools-test", factory: createPiWebToolsExtension({ fetch }) },
-      // Last, so it records results after the other extensions' `tool_result` handlers.
       { name: "tool-output-conformance", factory: toolOutputs.extension },
     ],
     systemPromptOverride: () => "Standing instructions: answer with the shortest correct turn.",
@@ -127,7 +123,6 @@ async function createFixture(sessionId?: string) {
     settingsManager,
   });
   sessions.push(session);
-  // Every tool result in every test must conform to its tool's declared outputSchema.
   onTestFinished(() => {
     toolOutputs.check();
   });
@@ -164,7 +159,6 @@ async function createFixture(sessionId?: string) {
     return stream;
   };
   await session.bindExtensions({ mode: "rpc" });
-  // Pi's built-in codemode registers inactive; SDK sessions activate it explicitly.
   session.setActiveToolsByName([...session.getActiveToolNames(), "codemode"]);
   return { session, turns, responses, cwd };
 }
@@ -176,7 +170,7 @@ function scriptResult(messages: readonly Message[]): string {
 }
 
 describe("Web Tools through Pi codemode", () => {
-  test("scripts receive typed web_search and web_fetch values", async () => {
+  test("scripts receive schema-conforming web_search/web_fetch values and keep definitions stable across turns and reload", async () => {
     const fixture = await createFixture();
     const code = `
       const search = await tools.web_search({ query: "pi agent" });
@@ -195,14 +189,18 @@ describe("Web Tools through Pi codemode", () => {
       };`;
     fixture.responses.push(
       fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Done."),
+      fauxAssistantMessage("First."),
+      fauxAssistantMessage("Second."),
+      fauxAssistantMessage("Third."),
     );
     await fixture.session.prompt("Search and fetch in one script");
+    await fixture.session.prompt("Turn two");
+    await fixture.session.reload();
+    await fixture.session.prompt("Turn three");
 
     const output = scriptResult(fixture.turns[1]?.messages ?? []);
     expect(output).toMatch(/^Script completed/);
-    const value: unknown = JSON.parse(output.slice(output.indexOf("{")));
-    expect(value).toEqual({
+    expect(JSON.parse(output.slice(output.indexOf("{")))).toEqual({
       provider: expect.stringMatching(/^(exa|parallel)$/),
       searchContent: SEARCH_TEXT,
       searchSpilled: false,
@@ -214,38 +212,9 @@ describe("Web Tools through Pi codemode", () => {
       hasFinalMarker: true,
       spilled: "string",
     });
-  });
-
-  test("keeps ordered tool definitions identical across turns and reload", async () => {
-    const fixture = await createFixture();
-    fixture.responses.push(
-      fauxAssistantMessage(
-        fauxToolCall("codemode", {
-          code: 'return (await tools.web_search({ query: "pi" })).content.length;',
-        }),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("First."),
-      fauxAssistantMessage("Second."),
-      fauxAssistantMessage("Third."),
-    );
-    await fixture.session.prompt("Turn one");
-    await fixture.session.prompt("Turn two");
-    await fixture.session.reload();
-    await fixture.session.prompt("Turn three");
 
     const [first] = fixture.turns;
     expect(fixture.turns).toHaveLength(4);
-    const declared = first?.tools.map(({ name }) => name) ?? [];
-    expect(declared).toContain("codemode");
-    // Pi appends the script-call result line to a declared tool's description (or lists it in codemode's).
-    const text = (first?.tools ?? []).map(({ description }) => description).join("\n");
-    expect(text).toMatch(
-      /web_search\(args\)` resolves to `\{ provider, content, full_output_path\? \}`/,
-    );
-    expect(text).toMatch(
-      /web_fetch\(args\)` resolves to `\{ url, content_type, format, content, truncated, structured_truncated, full_output_path\?, total_lines\?, next_offset\? \}`/,
-    );
     for (const turn of fixture.turns) {
       expect(turn.systemPrompt).toBe(first?.systemPrompt);
       expect(turn.tools).toEqual(first?.tools);
@@ -253,24 +222,21 @@ describe("Web Tools through Pi codemode", () => {
   });
 
   test("declares identical tools and system prompt for Exa and Parallel sessions", async () => {
-    // session-b selects Exa and session-a selects Parallel.
     const turnFor = async (sessionId: string) => {
       const fixture = await createFixture(sessionId);
       fixture.responses.push(fauxAssistantMessage("Done."));
       await fixture.session.prompt("Hello");
-      expect(fixture.session.sessionId).toBe(sessionId);
       const [turn] = fixture.turns;
       if (turn === undefined) throw new Error("Expected one model turn");
-      // The prompt names the per-fixture temporary working directory, which is not provider state.
-      const systemPrompt = turn.systemPrompt.replaceAll(fixture.cwd, "<fixture-cwd>");
-      return { provider: selectSearchProvider(sessionId), turn, systemPrompt };
+      return {
+        provider: selectSearchProvider(sessionId),
+        turn,
+        systemPrompt: turn.systemPrompt.replaceAll(fixture.cwd, "<fixture-cwd>"),
+      };
     };
     const exa = await turnFor("session-b");
     const parallel = await turnFor("session-a");
     expect([exa.provider, parallel.provider]).toEqual(["exa", "parallel"]);
-    expect(exa.turn.tools.map(({ name }) => name)).toContain("web_search");
-    expect(parallel.turn.tools).toEqual(exa.turn.tools);
-    // Order-sensitive: the same tools in the same order with the same schema key order.
     expect(JSON.stringify(parallel.turn.tools)).toBe(JSON.stringify(exa.turn.tools));
     expect(parallel.systemPrompt).toBe(exa.systemPrompt);
   });

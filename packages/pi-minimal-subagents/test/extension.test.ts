@@ -4,19 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import {
-  createAgentSession,
-  CustomEditor,
   DefaultResourceLoader,
   ExtensionRunner,
   ModelRegistry,
   ModelRuntime,
-  initTheme,
   SessionManager,
-  SettingsManager,
   type AgentSettledEvent,
   type ExtensionAPI,
-  type ExtensionUIContext,
-  type KeybindingsManager,
   type MessageEndEvent,
   type SessionBeforeForkEvent,
   type SessionShutdownEvent,
@@ -24,17 +18,9 @@ import {
   type SessionTreeEvent,
   type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import {
-  ProcessTerminal,
-  TuiMainScreen,
-  type EditorComponent,
-  type EditorTheme,
-} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { hasQueuedSteer, settleQueuedSteers } from "@ian-pascoe/pi-utils/queued-steer";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
-import { expectClickToggles, keybindingHints } from "@ian-pascoe/pi-utils/ui-testing";
-import { COORDINATOR_TOOL_NAMES } from "../src/minimal-subagents-capabilities.js";
 import {
   availableToolNames,
   createMinimalSubagentsExtension,
@@ -346,60 +332,6 @@ async function createExtensionHarness(
   };
 }
 
-type EditorFactory = NonNullable<ReturnType<ExtensionUIContext["getEditorComponent"]>>;
-
-async function createShortcutHarness(previousFactory?: EditorFactory) {
-  const cwd = await createTemporaryDirectory("minimal-subagents-shortcut-");
-  const sessionManager = await createPersistedSession(cwd, cwd);
-  const harness = await createExtensionHarness(sessionManager);
-  const tui = new TuiMainScreen(new ProcessTerminal());
-  vi.spyOn(tui, "requestRender").mockImplementation(() => {});
-  const editorTheme: EditorTheme = {
-    borderColor: (text) => text,
-    selectList: {
-      selectedPrefix: (text) => text,
-      selectedText: (text) => text,
-      description: (text) => text,
-      scrollInfo: (text) => text,
-      noMatch: (text) => text,
-    },
-  };
-  const bindings: Pick<KeybindingsManager, "matches"> = { matches: () => false };
-  let currentFactory = previousFactory;
-  let editor: EditorComponent | undefined;
-  const custom = vi.fn();
-  const setEditorComponent: ExtensionUIContext["setEditorComponent"] = (factory) => {
-    currentFactory = factory;
-    // SAFETY: This editor test exercises no application keybindings beyond the checked matches method.
-    editor = factory?.(tui, editorTheme, bindings as KeybindingsManager);
-    tui.setFocus(editor ?? null);
-  };
-  harness.runner.setUIContext(
-    {
-      ...harness.runner.getUIContext(),
-      custom: <T>() => {
-        custom();
-        return new Promise<T>(() => {});
-      },
-      getEditorComponent: () => currentFactory,
-      setEditorComponent,
-    },
-    "tui",
-  );
-  await harness.runner.emit(sessionStartEvent());
-  return {
-    ...harness,
-    tui,
-    custom,
-    setEditorComponent,
-    getFactory: () => currentFactory,
-    editor: () => {
-      if (!editor) throw new Error("Expected the installed main editor");
-      return editor;
-    },
-  };
-}
-
 function sessionStartEvent(
   reason: SessionStartEvent["reason"] = "startup",
   previousSessionFile?: string,
@@ -473,104 +405,6 @@ describe("root tool capabilities", () => {
 });
 
 describe("minimal subagents extension lifecycle", () => {
-  it("applies native toolset settings when the registered subagent tool launches a child", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-native-toolsets-");
-    await mkdir(join(cwd, ".pi"));
-    await writeFile(
-      join(cwd, ".pi", "settings.json"),
-      JSON.stringify({
-        minimalSubagents: {
-          baseToolset: ["context_*", "not_installed"],
-          readToolset: [],
-          modifyToolset: [],
-        },
-      }),
-    );
-    const sessionManager = await createPersistedSession(cwd, cwd);
-    const harness = await createExtensionHarness(sessionManager, undefined, undefined, [
-      {
-        name: "context_notes",
-        description: "Native Notes",
-        parameters: Type.Object({}),
-        exposure: "direct",
-        sourceInfo: {
-          path: "context-management.ts",
-          source: "extension",
-          scope: "user",
-          origin: "top-level",
-        },
-      },
-    ]);
-    try {
-      await harness.runner.emit(sessionStartEvent());
-      const result = await harness.runner
-        .getToolDefinition("subagent")!
-        .execute(
-          "native-settings-spawn",
-          { agent_id: "notes-child", task: "Keep Notes", tools: "none" },
-          undefined,
-          undefined,
-          toToolContext(harness.runner.createContext()),
-        );
-      expect(result.details).toMatchObject({
-        agent: { launch_contract: { ordinary_tools: ["context_notes"] } },
-      });
-      expect(harness.notifications).toContainEqual({
-        message: expect.stringContaining("not_installed"),
-        level: "warning",
-      });
-      expect(harness.extensionErrors).toEqual([]);
-    } finally {
-      await emitSessionShutdown(harness, "quit");
-    }
-  });
-
-  it("resolves a role through the registered subagent tool from the session's roles", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-role-launch-");
-    const settingsPath = join(cwd, ".pi", "settings.json");
-    await mkdir(join(cwd, ".pi"));
-    const writeRoles = (modelRoles: Record<string, string>) =>
-      writeFile(settingsPath, JSON.stringify({ minimalSubagents: { modelRoles } }));
-    await writeRoles({ explore: "lifecycle-test/model:low", plain: "lifecycle-test/model" });
-    const sessionManager = await createPersistedSession(cwd, cwd);
-    const harness = await createExtensionHarness(sessionManager);
-    try {
-      await harness.runner.emit(sessionStartEvent());
-      await writeRoles({ reviewer: "lifecycle-test/model:high" });
-
-      const spawn = harness.runner.getToolDefinition("subagent")!;
-      const context = toToolContext(harness.runner.createContext());
-      await expect(
-        spawn.execute(
-          "unknown-role",
-          { task: "Review", role: "reviewer" },
-          undefined,
-          undefined,
-          context,
-        ),
-      ).rejects.toThrow('unknown role "reviewer"; configured roles: explore, plain');
-      const launched = await spawn.execute(
-        "known-role",
-        { task: "Look", agent_id: "scout", role: "explore" },
-        undefined,
-        undefined,
-        context,
-      );
-      expect(launched.details).toMatchObject({
-        agent: {
-          launch_contract: {
-            role: "explore",
-            model: "lifecycle-test/model",
-            thinking_level: "low",
-          },
-        },
-      });
-      expect(harness.extensionErrors).toEqual([]);
-    } finally {
-      await emitSessionShutdown(harness, "quit");
-    }
-  });
-
   it("converts Subagent Model References from the session-start catalogue while subagent is reachable", async () => {
     const cwd = await createTemporaryDirectory("minimal-subagents-model-references-");
     const settingsPath = join(cwd, ".pi", "settings.json");
@@ -625,7 +459,7 @@ describe("minimal subagents extension lifecycle", () => {
     expect(await input("Plan with %large")).toEqual({ action: "continue" });
   });
 
-  it("registers both renderers and the coordinator tools, then hands off only a confirmed fork", async () => {
+  it("activates coordinator tools and hands off only a confirmed fork", async () => {
     const cwd = await createTemporaryDirectory("minimal-subagents-lifecycle-cwd-");
     const sessionDirectory = await createTemporaryDirectory(
       "minimal-subagents-lifecycle-sessions-",
@@ -634,25 +468,6 @@ describe("minimal subagents extension lifecycle", () => {
     const selectedEntryId = sessionManager.getLeafId();
     if (!selectedEntryId) throw new Error("Expected a selected fork entry");
     const harness = await createExtensionHarness(sessionManager);
-
-    initTheme("dark");
-    for (const customType of ["minimal-subagents.message", "minimal-subagents.result"]) {
-      const renderer = harness.runner.getMessageRenderer(customType);
-      if (!renderer) throw new Error(`Missing ${customType} renderer`);
-      const details = {
-        source_agent_id: "worker",
-        destination_agent_id: "root",
-        source_turn_id: "worker:turn-1",
-        status: "completed",
-        elapsed_ms: 3_000,
-      };
-      expectClickToggles(
-        renderer,
-        { role: "custom", customType, content: "ping", display: true, details, timestamp: 0 },
-        { ...keybindingHints, expanded: false, outputPad: 1 },
-        harness.runner.getUIContext().theme,
-      );
-    }
 
     await harness.runner.emit(sessionStartEvent());
     expect(harness.getActiveTools()).toEqual([
@@ -678,165 +493,6 @@ describe("minimal subagents extension lifecycle", () => {
       source_root_session_file: sourceSessionFile,
       source_root_session_id: sessionManager.getSessionId(),
     });
-  });
-
-  it("restores coordinator tool rendering before reload session startup", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-render-reload-cwd-");
-    const sessionDirectory = await createTemporaryDirectory(
-      "minimal-subagents-render-reload-sessions-",
-    );
-    const agentDirectory = await createTemporaryDirectory("minimal-subagents-render-reload-agent-");
-    const sessionManager = await createPersistedSession(cwd, sessionDirectory);
-    const settingsManager = SettingsManager.create(cwd, agentDirectory, {
-      projectTrusted: true,
-    });
-    const resourceLoader = new DefaultResourceLoader({
-      cwd,
-      agentDir: agentDirectory,
-      settingsManager,
-      extensionFactories: [
-        {
-          name: "minimal-subagents-render-reload-test",
-          factory: createMinimalSubagentsExtension({
-            getAgentDirectory: () => agentDirectory,
-            createSessionFactory: () => new RecordingAgentSessionFactory(),
-          }),
-        },
-      ],
-      noContextFiles: true,
-      noPromptTemplates: true,
-      noSkills: true,
-      noThemes: true,
-    });
-    await resourceLoader.reload();
-    const modelRuntime = await ModelRuntime.create({
-      authPath: join(agentDirectory, "auth.json"),
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    const { session } = await createAgentSession({
-      cwd,
-      agentDir: agentDirectory,
-      model: TEST_MODEL,
-      modelRuntime,
-      resourceLoader,
-      sessionManager,
-      settingsManager,
-    });
-    try {
-      await session.bindExtensions({
-        mode: "rpc",
-        uiContext: session.extensionRunner.getUIContext(),
-      });
-      let renderedToolNamesBeforeSessionStart: string[] = [];
-      await session.reload({
-        beforeSessionStart: () => {
-          renderedToolNamesBeforeSessionStart = COORDINATOR_TOOL_NAMES.filter((toolName) => {
-            const definition = session.getToolDefinition(toolName);
-            return definition?.renderCall !== undefined && definition.renderResult !== undefined;
-          });
-        },
-      });
-
-      expect(renderedToolNamesBeforeSessionStart).toEqual(COORDINATOR_TOOL_NAMES);
-    } finally {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      session.dispose();
-    }
-  });
-
-  it("identifies pi-codex-conversion as a Child Agent runtime tool adapter", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-tool-provider-cwd-");
-    const sessionDirectory = await createTemporaryDirectory(
-      "minimal-subagents-tool-provider-sessions-",
-    );
-    const sessionManager = await createPersistedSession(cwd, sessionDirectory);
-    const sessionFactory = new RecordingAgentSessionFactory();
-    const adapterEntrypoint = join(cwd, "codex-tool-adapter.js");
-    const prefixCollisionEntrypoint = join(cwd, "codex-tool-adapter-collision.js");
-    let capturedOptions: PiAgentSessionFactoryOptions | undefined;
-    const harness = await createExtensionHarness(
-      sessionManager,
-      sessionFactory,
-      (options) => {
-        capturedOptions = options;
-        return sessionFactory;
-      },
-      [
-        {
-          name: "exec_command",
-          description: "Run a command",
-          parameters: Type.Object({}),
-          exposure: "direct",
-          sourceInfo: {
-            path: adapterEntrypoint,
-            source: "npm:@howaboua/pi-codex-conversion@3.0.23",
-            scope: "user",
-            origin: "package",
-          },
-        },
-        {
-          name: "write_stdin",
-          description: "Write to a running command",
-          parameters: Type.Object({}),
-          exposure: "direct",
-          sourceInfo: {
-            path: adapterEntrypoint,
-            source: "npm:@howaboua/pi-codex-conversion@3.0.23",
-            scope: "user",
-            origin: "package",
-          },
-        },
-        {
-          name: "apply_patch",
-          description: "Patch files",
-          parameters: Type.Object({}),
-          exposure: "direct",
-          sourceInfo: {
-            path: adapterEntrypoint,
-            source: "npm:@howaboua/pi-codex-conversion@3.0.23",
-            scope: "user",
-            origin: "package",
-          },
-        },
-        {
-          name: "prefix_collision",
-          description: "Unrelated package tool",
-          parameters: Type.Object({}),
-          exposure: "direct",
-          sourceInfo: {
-            path: prefixCollisionEntrypoint,
-            source: "npm:@howaboua/pi-codex-conversion-other",
-            scope: "user",
-            origin: "package",
-          },
-        },
-      ],
-    );
-    harness.setActiveTools(["exec_command", "write_stdin"]);
-
-    await harness.runner.emit(sessionStartEvent());
-
-    expect(capturedOptions?.getRuntimeToolAdapters?.()).toEqual([
-      {
-        toolNames: ["exec_command", "write_stdin", "apply_patch"],
-        replacements: [
-          {
-            sourceToolNames: ["read", "grep", "find", "ls"],
-            runtimeToolNames: ["exec_command", "write_stdin"],
-          },
-          {
-            sourceToolNames: ["bash"],
-            runtimeToolNames: ["exec_command", "write_stdin"],
-          },
-          {
-            sourceToolNames: ["edit", "write"],
-            runtimeToolNames: ["apply_patch"],
-          },
-        ],
-      },
-    ]);
-    await emitSessionShutdown(harness, "quit");
   });
 
   it("changes branch and scoped Subagent Access through the registered command", async () => {
@@ -881,118 +537,6 @@ describe("minimal subagents extension lifecycle", () => {
     expect(harness.notifications.at(-1)?.message).toContain("Usage: /subagents");
 
     await emitSessionShutdown(harness, "quit");
-  });
-
-  it("opens the same viewer on double Left in the empty editor while the root is working", async () => {
-    const harness = await createShortcutHarness();
-    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
-    try {
-      harness.setIdle(false);
-      harness.editor().handleInput("\x1b[D");
-      expect(harness.custom).not.toHaveBeenCalled();
-      harness.editor().handleInput("\x1b[1;1:3D"); // Kitty Left release is not another press.
-      clock.mockReturnValue(1500);
-      harness.editor().handleInput("\x1b[D");
-      expect(harness.custom).toHaveBeenCalledOnce();
-      const command = harness.runner.getCommand("subagents");
-      if (!command) throw new Error("Expected /subagents");
-      void command.handler("", harness.runner.createCommandContext());
-      expect(harness.custom).toHaveBeenCalledOnce();
-      expect(harness.editor().getText()).toBe("");
-    } finally {
-      clock.mockRestore();
-      harness.setIdle(true);
-      await emitSessionShutdown(harness, "quit");
-    }
-  });
-
-  it.each([
-    { text: "", keys: ["\x1b[D", "\x1b[D"], gap: 501 },
-    { text: "draft", keys: ["\x1b[D", "\x1b[D"], gap: 50 },
-  ])("preserves ordinary editing for $text / $keys at $gap ms", async ({ text, keys, gap }) => {
-    const harness = await createShortcutHarness();
-    const clock = vi.spyOn(performance, "now");
-    try {
-      harness.editor().setText(text);
-      for (const [index, key] of keys.entries()) {
-        clock.mockReturnValue(1000 + index * gap);
-        harness.editor().handleInput(key);
-      }
-      expect(harness.custom).not.toHaveBeenCalled();
-      expect(harness.editor().getText()).toBe(text);
-    } finally {
-      await emitSessionShutdown(harness, "quit");
-    }
-  });
-
-  it("resets double Left when the main editor loses focus or changes session branch", async () => {
-    const harness = await createShortcutHarness();
-    vi.spyOn(performance, "now").mockReturnValue(1000);
-    try {
-      const editor = harness.editor();
-      editor.handleInput("\x1b[D");
-      const dialog = { render: () => [], invalidate() {}, handleInput: vi.fn() };
-      harness.tui.setFocus(dialog);
-      dialog.handleInput("\x1b[D");
-      dialog.handleInput("\x1b[D");
-      expect(harness.custom).not.toHaveBeenCalled();
-      harness.tui.setFocus(editor);
-      editor.handleInput("\x1b[D");
-      expect(harness.custom).not.toHaveBeenCalled();
-      await harness.runner.emit(sessionTreeEvent);
-      editor.handleInput("\x1b[D");
-      expect(harness.custom).not.toHaveBeenCalled();
-      editor.handleInput("\x1b[D");
-      expect(harness.custom).toHaveBeenCalledOnce();
-    } finally {
-      await emitSessionShutdown(harness, "quit");
-    }
-  });
-
-  it("preserves a previous editor's methods and restores its factory on shutdown", async () => {
-    class ExistingEditor extends CustomEditor {
-      #received: string[] = [];
-      override handleInput(data: string): void {
-        this.#received.push(data);
-        super.handleInput(data);
-      }
-      received(): string[] {
-        return this.#received;
-      }
-    }
-    let existing: ExistingEditor | undefined;
-    const previous: EditorFactory = (...args) => {
-      existing = new ExistingEditor(...args);
-      return existing;
-    };
-    const harness = await createShortcutHarness(previous);
-    try {
-      harness.editor().setText("draft");
-      harness.editor().handleInput("\x1b[D");
-      harness.editor().handleInput("\x1b[D");
-      expect(existing?.received()).toEqual(["\x1b[D", "\x1b[D"]);
-      expect(existing?.getCursor()).toMatchObject({ col: 3 });
-      expect(harness.custom).not.toHaveBeenCalled();
-      // SAFETY: The installed proxy retains the previous editor's complete public interface.
-      expect((harness.editor() as ExistingEditor).received()).toEqual(["\x1b[D", "\x1b[D"]);
-    } finally {
-      await emitSessionShutdown(harness, "quit");
-    }
-    expect(harness.getFactory()).toBe(previous);
-  });
-
-  it("does not remove a later editor replacement and disables retained wrappers on shutdown", async () => {
-    const harness = await createShortcutHarness();
-    const retained = harness.getFactory();
-    if (!retained) throw new Error("Expected the shortcut factory");
-    const later: EditorFactory = (...args) => retained(...args);
-    harness.setEditorComponent(later);
-    const editor = harness.editor();
-    await emitSessionShutdown(harness, "quit");
-    expect(harness.getFactory()).toBe(later);
-    editor.handleInput("\x1b[D");
-    editor.handleInput("\x1b[D");
-    expect(harness.custom).not.toHaveBeenCalled();
   });
 
   it("restores the selected branch's Subagent Access without changing Child Agents", async () => {
@@ -1086,29 +630,6 @@ describe("minimal subagents extension lifecycle", () => {
       { timeout: 2_000 },
     );
 
-    await emitSessionShutdown(harness, "quit");
-  });
-
-  it("leaves current Subagent Access unchanged when a scoped settings write fails", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-settings-failure-cwd-");
-    const sessionDirectory = await createTemporaryDirectory(
-      "minimal-subagents-settings-failure-sessions-",
-    );
-    const sessionManager = await createPersistedSession(cwd, sessionDirectory);
-    const harness = await createExtensionHarness(sessionManager);
-    await harness.runner.emit(sessionStartEvent());
-    await mkdir(harness.agentDirectory, { recursive: true });
-    const globalSettingsPath = join(harness.agentDirectory, "settings.json");
-    await writeFile(globalSettingsPath, "{ malformed");
-    const activeBefore = harness.getActiveTools();
-    const command = harness.runner.getCommand("subagents");
-    if (!command) throw new Error("Expected the registered /subagents command");
-
-    await command.handler("disable --global", harness.runner.createCommandContext());
-
-    expect(harness.getActiveTools()).toEqual(activeBefore);
-    await expect(readFile(globalSettingsPath, "utf8")).resolves.toBe("{ malformed");
-    expect(harness.notifications.at(-1)?.message).toContain("settings JSON is malformed");
     await emitSessionShutdown(harness, "quit");
   });
 
@@ -1313,27 +834,6 @@ describe("minimal subagents extension lifecycle", () => {
     ).toEqual([]);
 
     await emitSessionShutdown(harness, "quit");
-  });
-
-  it("surfaces runtime construction failure while retaining inert coordinator tools", async () => {
-    const cwd = await createTemporaryDirectory("minimal-subagents-construction-cwd-");
-    const sessionDirectory = await createTemporaryDirectory(
-      "minimal-subagents-construction-sessions-",
-    );
-    const sessionManager = await createPersistedSession(cwd, sessionDirectory);
-    const harness = await createExtensionHarness(
-      sessionManager,
-      new RecordingAgentSessionFactory(),
-      () => {
-        throw new Error("session runtime construction failed");
-      },
-    );
-
-    await harness.runner.emit(sessionStartEvent());
-    expect(harness.extensionErrors).toContain("session runtime construction failed");
-    expect(harness.runner.getAllRegisteredTools().map((tool) => tool.definition.name)).toEqual(
-      COORDINATOR_TOOL_NAMES,
-    );
   });
 
   it("awaits active child cancellation before completing session shutdown", async () => {

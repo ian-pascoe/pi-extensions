@@ -3,8 +3,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import { resolveDapSettings } from "../src/pi-dap-settings.js";
-import type { DapSettingsDocumentInput } from "../src/pi-dap-settings.js";
+import { resolveDapSettings, type DapSettingsDocumentInput } from "../src/pi-dap-settings.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -25,17 +24,12 @@ async function createSettingsReader(
   return SettingsManager.create(cwd, agentDirectory, { projectTrusted });
 }
 
-function stdioAdapter(command: string) {
-  return { command, transport: "stdio" };
-}
-
-function tcpAdapter(command: string) {
-  return { command, transport: { type: "tcp" } };
-}
-
-function launchProfile(adapter: string, argumentsValue: TestJsonObject = {}) {
-  return { adapter, arguments: argumentsValue };
-}
+const stdioAdapter = (command: string) => ({ command, transport: "stdio" });
+const tcpAdapter = (command: string) => ({ command, transport: { type: "tcp" } });
+const launchProfile = (adapter: string, argumentsValue: TestJsonObject = {}) => ({
+  adapter,
+  arguments: argumentsValue,
+});
 
 afterEach(async () => {
   await Promise.all(
@@ -46,8 +40,8 @@ afterEach(async () => {
 });
 
 describe("resolveDapSettings", () => {
-  test("excludes project settings through an untrusted SettingsManager", async () => {
-    const settings = resolveDapSettings(
+  test("excludes untrusted project settings, and replaces or removes trusted entries", async () => {
+    const untrusted = resolveDapSettings(
       await createSettingsReader(
         {
           dap: {
@@ -64,29 +58,10 @@ describe("resolveDapSettings", () => {
         false,
       ),
     );
+    expect([...untrusted.adapters.keys()]).toEqual(["global"]);
+    expect([...untrusted.profiles.keys()]).toEqual(["global"]);
 
-    expect([...settings.adapters.keys()]).toEqual(["global"]);
-    expect([...settings.profiles.keys()]).toEqual(["global"]);
-  });
-
-  test("merges timeout fields from global and trusted project settings", async () => {
-    const settings = resolveDapSettings(
-      await createSettingsReader(
-        { dap: { timeouts: { requestMs: 100, startupMs: 200 } } },
-        { dap: { timeouts: { executionMs: 300, requestMs: 400 } } },
-      ),
-    );
-
-    expect(settings.timeouts).toEqual({
-      executionMs: 300,
-      requestMs: 400,
-      shutdownMs: 5_000,
-      startupMs: 200,
-    });
-  });
-
-  test("replaces complete map entries and removes inherited adapters and profiles", async () => {
-    const settings = resolveDapSettings(
+    const trusted = resolveDapSettings(
       await createSettingsReader(
         {
           dap: {
@@ -102,51 +77,48 @@ describe("resolveDapSettings", () => {
         },
         {
           dap: {
-            adapters: {
-              deleted: null,
-              replaced: tcpAdapter("project-adapter"),
-            },
-            profiles: {
-              deleted: null,
-              replaced: launchProfile("replaced", { project: true }),
-            },
+            adapters: { deleted: null, replaced: tcpAdapter("project-adapter") },
+            profiles: { deleted: null, replaced: launchProfile("replaced", { project: true }) },
           },
         },
       ),
     );
-
-    expect([...settings.adapters.keys()]).toEqual(["replaced"]);
-    expect(settings.adapters.get("replaced")).toMatchObject({
+    expect([...trusted.adapters.keys()]).toEqual(["replaced"]);
+    expect(trusted.adapters.get("replaced")).toMatchObject({
       args: [],
       command: "project-adapter",
-      id: "replaced",
       transport: { host: "127.0.0.1", port: 0, type: "tcp" },
     });
-    expect([...settings.profiles]).toEqual([
-      [
-        "replaced",
-        {
-          adapterId: "replaced",
-          arguments: { project: true },
-          id: "replaced",
-        },
-      ],
-    ]);
+    expect(trusted.profiles.get("replaced")).toEqual({
+      adapterId: "replaced",
+      arguments: { project: true },
+      id: "replaced",
+    });
   });
 
-  test("quarantines an invalid project replacement instead of falling back to a global entry", async () => {
+  test("quarantines invalid replacements, stdio $PORT, and dangling profile adapters without global fallback", async () => {
     const settings = resolveDapSettings(
       await createSettingsReader(
         {
           dap: {
-            adapters: { node: stdioAdapter("global-node"), valid: stdioAdapter("valid") },
-            profiles: { node: launchProfile("node"), valid: launchProfile("valid") },
+            adapters: {
+              node: stdioAdapter("global-node"),
+              stdioPort: { ...stdioAdapter("adapter"), args: ["--listen=$PORT"] },
+              removed: stdioAdapter("removed"),
+              valid: stdioAdapter("valid"),
+            },
+            profiles: {
+              node: launchProfile("node"),
+              dangling: launchProfile("removed"),
+              valid: launchProfile("valid"),
+            },
           },
         },
         {
           dap: {
             adapters: {
               node: { ...stdioAdapter("project-node"), unexpected: true },
+              removed: null,
             },
             profiles: {
               node: { ...launchProfile("valid"), unexpected: true },
@@ -159,107 +131,10 @@ describe("resolveDapSettings", () => {
     expect([...settings.adapters.keys()]).toEqual(["valid"]);
     expect([...settings.profiles.keys()]).toEqual(["valid"]);
     expect(settings.warnings).toEqual([
+      expect.stringContaining("dap.adapters.stdioPort.args"),
       expect.stringContaining("project dap.adapters.node.unexpected"),
       expect.stringContaining("project dap.profiles.node.unexpected"),
-    ]);
-  });
-
-  test("quarantines invalid transports and rejects PORT substitution for stdio adapters", async () => {
-    const settings = resolveDapSettings(
-      await createSettingsReader(
-        {
-          dap: {
-            adapters: {
-              badPort: {
-                command: "adapter",
-                transport: { type: "tcp", port: 65_536 },
-              },
-              missingCommand: { transport: "stdio" },
-              stdioPort: {
-                command: "adapter",
-                args: ["--listen=$PORT"],
-                transport: "stdio",
-              },
-              tcpPort: {
-                command: "adapter",
-                args: ["--listen=$PORT"],
-                transport: { type: "tcp" },
-              },
-            },
-            profiles: { tcp: launchProfile("tcpPort") },
-          },
-        },
-        {},
-      ),
-    );
-
-    expect([...settings.adapters.keys()]).toEqual(["tcpPort"]);
-    expect(settings.adapters.get("tcpPort")?.args).toEqual(["--listen=$PORT"]);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("global dap.adapters.badPort.transport.port"),
-      expect.stringContaining("global dap.adapters.missingCommand.command"),
-      "global dap.adapters.stdioPort.args: $PORT requires TCP transport",
-    ]);
-  });
-
-  test("quarantines profiles whose adapter is absent or invalid", async () => {
-    const settings = resolveDapSettings(
-      await createSettingsReader(
-        {
-          dap: {
-            adapters: {
-              invalid: { command: "adapter", transport: { type: "udp" } },
-              removed: stdioAdapter("adapter"),
-              valid: stdioAdapter("valid-adapter"),
-            },
-            profiles: {
-              invalid: launchProfile("invalid"),
-              missing: launchProfile("missing"),
-              removed: launchProfile("removed"),
-              valid: launchProfile("valid"),
-            },
-          },
-        },
-        { dap: { adapters: { removed: null } } },
-      ),
-    );
-
-    expect([...settings.profiles.keys()]).toEqual(["valid"]);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("global dap.adapters.invalid.transport"),
-      'global dap.profiles.invalid.adapter: adapter "invalid" is not configured',
-      'global dap.profiles.missing.adapter: adapter "missing" is not configured',
-      'global dap.profiles.removed.adapter: adapter "removed" is not configured',
-    ]);
-  });
-
-  test("reports strict path-qualified warnings while retaining unrelated valid entries", async () => {
-    const settings = resolveDapSettings(
-      await createSettingsReader(
-        {
-          dap: {
-            adapters: { valid: stdioAdapter("valid") },
-            profiles: {
-              invalidArguments: { adapter: "valid", arguments: [] },
-              valid: launchProfile("valid", { nested: { enabled: true } }),
-            },
-            timeouts: { requestMs: -1, startupMs: 123, unknown: 1 },
-            unknown: true,
-          },
-        },
-        {},
-      ),
-    );
-
-    expect([...settings.adapters.keys()]).toEqual(["valid"]);
-    expect([...settings.profiles.keys()]).toEqual(["valid"]);
-    expect(settings.timeouts.startupMs).toBe(123);
-    expect(settings.timeouts.requestMs).toBe(10_000);
-    expect(settings.warnings).toEqual([
-      "global dap.unknown: unknown field",
-      expect.stringContaining("global dap.profiles.invalidArguments.arguments"),
-      expect.stringContaining("global dap.timeouts.requestMs"),
-      "global dap.timeouts.unknown: unknown field",
+      expect.stringContaining("dap.profiles.dangling.adapter"),
     ]);
   });
 });

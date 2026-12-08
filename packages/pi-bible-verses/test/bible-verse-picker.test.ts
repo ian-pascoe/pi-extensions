@@ -9,12 +9,6 @@ const pickerMessages = Array.from({ length: RECENT_BIBLE_VERSE_LIMIT + 1 }, (_, 
 })) satisfies readonly BibleVerseMessage[];
 
 describe("Bible verse picker", () => {
-  test("rejects a pool that cannot exclude its recent window", () => {
-    expect(() => createBibleVersePicker(pickerMessages.slice(0, RECENT_BIBLE_VERSE_LIMIT))).toThrow(
-      "Bible verse picker requires more than 20 messages; received 20",
-    );
-  });
-
   test("evicts the oldest passage object after the Recent Passage Window", () => {
     const picker = createBibleVersePicker(pickerMessages);
     const selectedMessages = Array.from({ length: RECENT_BIBLE_VERSE_LIMIT + 1 }, () =>

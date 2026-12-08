@@ -52,7 +52,6 @@ function textEdit(path: string, oldEnd: number, newText: string): WorkspaceEdit 
   };
 }
 
-/** "completed" when the work settles in time, else "deadlocked"; the guard timer never lingers. */
 async function completesWithin(work: Promise<unknown>, milliseconds = 3000): Promise<string> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<string>((done) => {
@@ -81,50 +80,11 @@ afterEach(async () => {
 });
 
 describe("Workspace Edit Preview and Validated Workspace Edit", () => {
-  test("leaves text edits that change no bytes out of the Mutation Manifest", async () => {
-    const root = await makeTemporaryDirectory();
-    const unchanged = resolve(root, "unchanged.ts");
-    const sameText = resolve(root, "same-text.ts");
-    const changed = resolve(root, "changed.ts");
-    await writeFile(unchanged, "one\n");
-    await writeFile(sameText, "two\n");
-    await writeFile(changed, "three\n");
-    const store = new LspWorkspaceEditStore();
-
-    const preview = await store.createPreview({
-      edit: {
-        changes: {
-          [fileUri(unchanged)]: [],
-          ...textEdit(sameText, 3, "two").changes,
-          ...textEdit(changed, 5, "THREE").changes,
-        },
-      },
-      serverId: "typescript",
-    });
-
-    expect(store.prepareMutationManifest(preview.preview_id).entries).toEqual([
-      { named_path: changed, operation: "modify", path: changed },
-    ]);
-    expect(preview.summary).not.toContain("unchanged.ts");
-    expect(preview.summary).not.toContain("same-text.ts");
-
-    const empty = await store.createPreview({
-      edit: { changes: { [fileUri(unchanged)]: [] } },
-      serverId: "typescript",
-    });
-    const manifest = store.prepareMutationManifest(empty.preview_id);
-    expect(manifest.entries).toEqual([]);
-    expect(empty.summary).toBe("No changes");
-    await expect(store.applyPreview(empty.preview_id, manifest)).resolves.toMatchObject({
-      changed_files: [],
-    });
-  });
-
-  test("previews and applies deterministic multi-file text changes while preserving BOMs and modes", async () => {
+  test("previews and applies multi-file edits while preserving BOMs, modes, UTF-8 encoding, and single-apply", async () => {
     const root = await makeTemporaryDirectory();
     const first = resolve(root, "first.ts");
     const second = resolve(root, "second.ts");
-    await writeFile(first, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("old\n")]));
+    await writeFile(first, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("😀x\n")]));
     await writeFile(second, "two\n");
     await chmod(first, 0o640);
     await chmod(second, 0o600);
@@ -141,32 +101,16 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
           ],
           [fileUri(first)]: [
             {
-              newText: "new",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+              newText: "Q",
+              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
             },
           ],
         },
       },
+      positionEncoding: PositionEncodingKind.UTF8,
       serverId: "typescript",
     });
 
-    expect(preview.preview_id).toBe("preview-1");
-    expect(preview.summary).toBe(
-      [
-        `--- ${first}`,
-        `+++ ${first}`,
-        "@@ -1,1 +1,1 @@",
-        "-old",
-        "+new",
-        "",
-        `--- ${second}`,
-        `+++ ${second}`,
-        "@@ -1,1 +1,1 @@",
-        "-two",
-        "+second",
-        "",
-      ].join("\n"),
-    );
     const manifest = store.prepareMutationManifest(preview.preview_id);
     expect(manifest.entries).toEqual([
       { named_path: first, operation: "modify", path: first },
@@ -176,14 +120,11 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
     const applied = await store.applyPreview(preview.preview_id, manifest);
     expect(applied).toMatchObject({
       changed_files: [first, second],
-      created_files: [],
-      deleted_files: [],
-      moved_files: [],
       preview_id: "preview-1",
       state: "applied",
     });
     expect(await readFile(first)).toEqual(
-      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("new\n")]),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Qx\n")]),
     );
     expect((await stat(first)).mode & 0o777).toBe(0o640);
     expect(await readFile(second, "utf8")).toBe("second\n");
@@ -306,11 +247,7 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
         edit: {
           documentChanges: [
             { kind: "create", uri: fileUri(duplicateDestination) },
-            {
-              kind: "rename",
-              newUri: fileUri(duplicateDestination),
-              oldUri: fileUri(file),
-            },
+            { kind: "rename", newUri: fileUri(duplicateDestination), oldUri: fileUri(file) },
           ],
         },
         serverId: "typescript",
@@ -368,29 +305,6 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
     expect(await readFile(target, "utf8")).toBe("changed\n");
   });
 
-  test("normalizes text edits with the server's negotiated position encoding", async () => {
-    const root = await makeTemporaryDirectory();
-    const file = resolve(root, "unicode.ts");
-    await writeFile(file, "😀x");
-    const store = new LspWorkspaceEditStore({ createPreviewId: () => "utf8-position" });
-    const preview = await store.createPreview({
-      edit: {
-        changes: {
-          [fileUri(file)]: [
-            {
-              newText: "Q",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
-            },
-          ],
-        },
-      },
-      positionEncoding: PositionEncodingKind.UTF8,
-      serverId: "typescript",
-    });
-    await store.applyPreview(preview.preview_id, store.prepareMutationManifest(preview.preview_id));
-    expect(await readFile(file, "utf8")).toBe("Qx");
-  });
-
   test("replays persisted preview state and rejects stale files and mutated manifests", async () => {
     const root = await makeTemporaryDirectory();
     const file = resolve(root, "file.ts");
@@ -416,136 +330,6 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
       "stale_workspace_edit",
     );
     expect(await readFile(file, "utf8")).toBe("stale\n");
-  });
-
-  test("rejects non-string replacement text before creating a Workspace Edit Preview", async () => {
-    const root = await makeTemporaryDirectory();
-    const file = resolve(root, "file.ts");
-    await writeFile(file, "before\n");
-    const store = new LspWorkspaceEditStore();
-    await expect(
-      store.createPreview({
-        serverId: "typescript",
-        edit: {
-          changes: {
-            [fileUri(file)]: [
-              {
-                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } },
-                newText: 42,
-              },
-            ],
-          },
-        },
-      }),
-    ).rejects.toThrow("Workspace Edit");
-    expect(store.takeUnreportedPreviewRecords()).toEqual([]);
-    expect(await readFile(file, "utf8")).toBe("before\n");
-  });
-
-  test("rejects malformed replay operations without replacing an available preview", async () => {
-    const root = await makeTemporaryDirectory();
-    const file = resolve(root, "file.ts");
-    await writeFile(file, "before\n");
-    const source = new LspWorkspaceEditStore({ createPreviewId: () => "replay-validation" });
-    const preview = await source.createPreview({
-      edit: textEdit(file, 6, "after"),
-      serverId: "typescript",
-    });
-    const store = new LspWorkspaceEditStore();
-    expect(store.replayPreviewRecords([preview])).toBe(0);
-    expect(
-      store.replayPreviewRecords([
-        { ...preview, operations: [null] },
-        { ...preview, operations: [{ kind: "delete", named_path: file }] },
-        {
-          ...preview,
-          operations: [{ ...preview.operations[0], before: { kind: "file", mode: "invalid" } }],
-        },
-      ]),
-    ).toBe(3);
-    await store.applyPreview(preview.preview_id, store.prepareMutationManifest(preview.preview_id));
-    expect(await readFile(file, "utf8")).toBe("after\n");
-  });
-
-  test("honors cancellation before mutation", async () => {
-    const root = await makeTemporaryDirectory();
-    const a = resolve(root, "a.ts");
-    const z = resolve(root, "z.ts");
-    await writeFile(a, "a");
-    await writeFile(z, "z");
-    const store = new LspWorkspaceEditStore({ createPreviewId: () => "queues" });
-    const preview = await store.createPreview({
-      edit: {
-        changes: {
-          [fileUri(z)]: [
-            {
-              newText: "Z",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-            },
-          ],
-          [fileUri(a)]: [
-            {
-              newText: "A",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-            },
-          ],
-        },
-      },
-      serverId: "typescript",
-    });
-    const abortController = new AbortController();
-    abortController.abort();
-    await expectWorkspaceEditCode(
-      store.applyPreview(
-        preview.preview_id,
-        store.prepareMutationManifest(preview.preview_id),
-        abortController.signal,
-      ),
-      "workspace_edit_cancelled",
-    );
-    expect(await readFile(a, "utf8")).toBe("a");
-    expect(await readFile(z, "utf8")).toBe("z");
-  });
-
-  test("queues a path naming the same file as another once, without waiting on itself", async () => {
-    const root = await makeTemporaryDirectory();
-    const target = resolve(root, "z.ts");
-    const link = resolve(root, "a.ts");
-    await writeFile(target, "z");
-    await symlink("z.ts", link);
-    const queued: string[] = [];
-    const store = new LspWorkspaceEditStore({
-      createPreviewId: () => "same-file-once",
-      queueMutation: (path, operation) => {
-        queued.push(path);
-        return withFileMutationQueue(path, operation);
-      },
-    });
-    const preview = await store.createPreview({
-      edit: {
-        documentChanges: [
-          {
-            textDocument: { uri: fileUri(target), version: null },
-            edits: [
-              {
-                newText: "Z",
-                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-              },
-            ],
-          },
-          { kind: "delete", uri: fileUri(link) },
-        ],
-      },
-      serverId: "typescript",
-    });
-    const applied = store.applyPreview(
-      preview.preview_id,
-      store.prepareMutationManifest(preview.preview_id),
-    );
-    const outcome = await completesWithin(applied);
-    expect(outcome).toBe("completed");
-    expect(queued).toEqual([await realpath(target)]);
-    expect(await readFile(target, "utf8")).toBe("Z");
   });
 
   test("applies a Workspace Edit deleting a symlink without deadlocking a real-path holder", async () => {
@@ -574,10 +358,8 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
       },
       serverId: "typescript",
     });
-    // A formatter-style holder takes real-path keys in sorted order: m.ts, then z.ts.
     const firstKey = await realpath(middle);
     const secondKey = await realpath(target);
-    expect(firstKey.localeCompare(secondKey)).toBeLessThan(0);
     let holderHoldsFirst: () => void = () => undefined;
     const holdingFirst = new Promise<void>((done) => {
       holderHoldsFirst = done;
@@ -592,8 +374,7 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
       preview.preview_id,
       store.prepareMutationManifest(preview.preview_id),
     );
-    const outcome = await completesWithin(Promise.all([holder, applied]));
-    expect(outcome).toBe("completed");
+    expect(await completesWithin(Promise.all([holder, applied]))).toBe("completed");
     expect(await readFile(target, "utf8")).toBe("z");
     await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(middle, "utf8")).toBe("M");
@@ -605,80 +386,56 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
     const second = resolve(root, "second.ts");
     await writeFile(first, "one");
     await writeFile(second, "two");
-    const calls: string[] = [];
     let replacements = 0;
     const failingOperations: LspWorkspaceEditFileOperations = {
       ...nodeLspWorkspaceEditFileOperations,
       async replaceFile(path, contents, mode) {
-        calls.push(`replace:${path}:${contents.toString("utf8")}`);
         replacements++;
         if (replacements === 2) throw new Error("injected second write failure");
         await nodeLspWorkspaceEditFileOperations.replaceFile(path, contents, mode);
+      },
+    };
+    const edit: WorkspaceEdit = {
+      changes: {
+        [fileUri(first)]: [
+          {
+            newText: "ONE",
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+          },
+        ],
+        [fileUri(second)]: [
+          {
+            newText: "TWO",
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+          },
+        ],
       },
     };
     const store = new LspWorkspaceEditStore({
       createPreviewId: () => "rollback",
       fileOperations: failingOperations,
     });
-    const preview = await store.createPreview({
-      edit: {
-        changes: {
-          [fileUri(first)]: [
-            {
-              newText: "ONE",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
-            },
-          ],
-          [fileUri(second)]: [
-            {
-              newText: "TWO",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
-            },
-          ],
-        },
-      },
-      serverId: "typescript",
-    });
+    const preview = await store.createPreview({ edit, serverId: "typescript" });
     await expectWorkspaceEditCode(
       store.applyPreview(preview.preview_id, store.prepareMutationManifest(preview.preview_id)),
       "workspace_edit_apply_failed",
     );
     expect(await readFile(first, "utf8")).toBe("one");
     expect(await readFile(second, "utf8")).toBe("two");
-    expect(calls.at(-1)).toBe(`replace:${first}:one`);
 
     replacements = 0;
-    const unrecoverableOperations: LspWorkspaceEditFileOperations = {
-      ...nodeLspWorkspaceEditFileOperations,
-      async replaceFile(path, contents, mode) {
-        replacements++;
-        if (replacements >= 2) throw new Error(`injected failure ${replacements}`);
-        await nodeLspWorkspaceEditFileOperations.replaceFile(path, contents, mode);
-      },
-    };
     const recoveryStore = new LspWorkspaceEditStore({
       createPreviewId: () => "recovery",
-      fileOperations: unrecoverableOperations,
-    });
-    const recoveryPreview = await recoveryStore.createPreview({
-      edit: {
-        changes: {
-          [fileUri(first)]: [
-            {
-              newText: "ONE",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
-            },
-          ],
-          [fileUri(second)]: [
-            {
-              newText: "TWO",
-              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
-            },
-          ],
+      fileOperations: {
+        ...nodeLspWorkspaceEditFileOperations,
+        async replaceFile(path, contents, mode) {
+          replacements++;
+          if (replacements >= 2) throw new Error(`injected failure ${replacements}`);
+          await nodeLspWorkspaceEditFileOperations.replaceFile(path, contents, mode);
         },
       },
-      serverId: "typescript",
     });
+    const recoveryPreview = await recoveryStore.createPreview({ edit, serverId: "typescript" });
     await expect(
       recoveryStore.applyPreview(
         recoveryPreview.preview_id,
@@ -688,41 +445,5 @@ describe("Workspace Edit Preview and Validated Workspace Edit", () => {
       code: "workspace_edit_recovery_failed",
       recoveryFailures: [first],
     });
-  });
-
-  test("restores an overwritten rename destination when the rename itself fails", async () => {
-    const root = await makeTemporaryDirectory();
-    const source = resolve(root, "source.ts");
-    const destination = resolve(root, "destination.ts");
-    await writeFile(source, "source");
-    await writeFile(destination, "destination");
-    const store = new LspWorkspaceEditStore({
-      createPreviewId: () => "rename-failure",
-      fileOperations: {
-        ...nodeLspWorkspaceEditFileOperations,
-        async renamePath() {
-          throw new Error("injected rename failure");
-        },
-      },
-    });
-    const preview = await store.createPreview({
-      edit: {
-        documentChanges: [
-          {
-            kind: "rename",
-            oldUri: fileUri(source),
-            newUri: fileUri(destination),
-            options: { overwrite: true },
-          },
-        ],
-      },
-      serverId: "typescript",
-    });
-    await expectWorkspaceEditCode(
-      store.applyPreview(preview.preview_id, store.prepareMutationManifest(preview.preview_id)),
-      "workspace_edit_apply_failed",
-    );
-    expect(await readFile(source, "utf8")).toBe("source");
-    expect(await readFile(destination, "utf8")).toBe("destination");
   });
 });

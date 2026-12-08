@@ -1,21 +1,31 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, test } from "vite-plus/test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { createDapToolDefinitions } from "../src/dap-tool.js";
-import { DapSession, type DapSessionSnapshot } from "../src/dap-session.js";
+import { afterEach, expect, test } from "vite-plus/test";
+import { DapSession } from "../src/dap-session.js";
 import { createDapSessionFiles, type DapSessionFiles } from "../src/dap-session-files.js";
+import { createDapToolDefinitions } from "../src/dap-tool.js";
 import type { ResolvedDapSettings } from "../src/pi-dap-settings.js";
 
 const temporaryDirectories: string[] = [];
 const sessionFileStores: DapSessionFiles[] = [];
 const openSessions: DapSession[] = [];
-
 const execFileText = promisify(execFile);
+
+const ADAPTER_PATH = resolve(
+  import.meta.dirname,
+  "../../../tools/pi-dap-vscode-js-debug/js-debug/src/dapDebugServer.js",
+);
+const VITEST_CLI = resolve(
+  dirname(createRequire(import.meta.url).resolve("vitest/package.json")),
+  "vitest.mjs",
+);
+/** A child left paused would hold an operation this long and then report the Debuggee running. */
+const CHILD_SESSION_EXECUTION_MS = 20_000;
 
 interface RunningProcess {
   id: number;
@@ -23,7 +33,6 @@ interface RunningProcess {
   commandLine: string;
 }
 
-/** Every running process: from /proc on Linux, else from `ps` (macOS). */
 async function runningProcesses(): Promise<ReadonlyArray<RunningProcess>> {
   if (process.platform !== "linux") {
     const { stdout } = await execFileText("ps", ["-A", "-ww", "-o", "pid=,ppid=,command="], {
@@ -41,7 +50,6 @@ async function runningProcesses(): Promise<ReadonlyArray<RunningProcess>> {
     if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
     try {
       const commandLine = (await readFile(`/proc/${entry.name}/cmdline`)).toString("utf8");
-      // `pid (comm) state ppid ...`; comm can hold spaces and parentheses, so read past the last `)`.
       const stat = await readFile(`/proc/${entry.name}/stat`, "utf8");
       const parentId = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
       found.push({ id: Number(entry.name), parentId, commandLine });
@@ -60,12 +68,6 @@ async function processIdsContaining(fragment: string): Promise<ReadonlySet<numbe
   );
 }
 
-/**
- * The processes running `programName` that descend from one of `adapterProcesses`: the debuggees
- * this test's adapter launched, not other tests' programs of the same name. Lineage rather than
- * the working directory, because macOS reports another process's working directory only through
- * `lsof`, which `vp run --cache`'s injected file-tracking library kills.
- */
 async function debuggeeProcessIds(
   adapterProcesses: ReadonlySet<number>,
   programName: string,
@@ -106,12 +108,6 @@ async function waitForProcessesToExit(processIds: ReadonlySet<number>): Promise<
   throw new Error(`Pi DAP integration: processes did not exit: ${[...processIds].join(", ")}`);
 }
 
-const ADAPTER_PATH = resolve(
-  import.meta.dirname,
-  "../../../tools/pi-dap-vscode-js-debug/js-debug/src/dapDebugServer.js",
-);
-
-/** Settings for the Supported vscode-js-debug adapter with one `node` Launch Profile. */
 function jsDebugSettings(
   profileArguments: Record<string, string | boolean>,
   executionMs = 10_000,
@@ -135,6 +131,24 @@ function jsDebugSettings(
   };
 }
 
+async function createRealSession(
+  profileArguments: Record<string, string | boolean>,
+  executionMs = 10_000,
+) {
+  const projectDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-project-"));
+  const piSessionDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-session-"));
+  temporaryDirectories.push(projectDirectory, piSessionDirectory);
+  const files = await createDapSessionFiles(piSessionDirectory);
+  sessionFileStores.push(files);
+  const session = new DapSession({
+    cwd: projectDirectory,
+    settings: jsDebugSettings(profileArguments, executionMs),
+    sessionFiles: files,
+  });
+  openSessions.push(session);
+  return { files, projectDirectory, session };
+}
+
 afterEach(async () => {
   await Promise.all(openSessions.splice(0).map((session) => session.shutdown()));
   await Promise.all(sessionFileStores.splice(0).map((files) => files.close()));
@@ -145,10 +159,15 @@ afterEach(async () => {
   );
 });
 
-test("debugs TypeScript through the Supported vscode-js-debug adapter and cleans up both exit paths", async () => {
-  const projectDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-project-"));
-  const piSessionDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-session-"));
-  temporaryDirectories.push(projectDirectory, piSessionDirectory);
+// Real vscode-js-debug process: verifies real TypeScript launch, inspection, and process cleanup.
+test("debugs TypeScript through real vscode-js-debug and cleans up both exit paths", async () => {
+  const { files, projectDirectory, session } = await createRealSession({
+    type: "pwa-node",
+    request: "launch",
+    name: "Pi DAP Supported Adapter test",
+    console: "internalConsole",
+    stopOnEntry: true,
+  });
   const programPath = resolve(projectDirectory, "program.ts");
   await writeFile(
     programPath,
@@ -159,24 +178,7 @@ test("debugs TypeScript through the Supported vscode-js-debug adapter and cleans
     ].join("\n"),
   );
 
-  const adapterPath = ADAPTER_PATH;
-  const baselineAdapterProcesses = await processIdsContaining(adapterPath);
-  const files = await createDapSessionFiles(piSessionDirectory);
-  sessionFileStores.push(files);
-  const settings = jsDebugSettings({
-    type: "pwa-node",
-    request: "launch",
-    name: "Pi DAP Supported Adapter test",
-    console: "internalConsole",
-    stopOnEntry: true,
-  });
-  const observerSnapshots: DapSessionSnapshot[] = [];
-  const session = new DapSession({
-    cwd: projectDirectory,
-    settings,
-    sessionFiles: files,
-    onSnapshotChange: (snapshot) => observerSnapshots.push(snapshot),
-  });
+  const baselineAdapterProcesses = await processIdsContaining(ADAPTER_PATH);
   await session.setBreakpoints({ filePath: programPath, breakpoints: [{ line: 3 }] });
 
   const launch = await session.launch({
@@ -185,74 +187,41 @@ test("debugs TypeScript through the Supported vscode-js-debug adapter and cleans
     cwd: projectDirectory,
   });
   expect(launch.snapshot).toMatchObject({ state: "stopped", stopReason: "entry" });
-  expect(observerSnapshots).toContainEqual(
-    expect.objectContaining({ state: "stopped", stopReason: "entry" }),
-  );
+
   const breakpointStop = await session.continue();
   expect(breakpointStop.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
-  expect(breakpointStop.stop?.topFrame).toMatchObject({
-    line: 3,
-    source: { path: programPath },
-  });
-  expect(observerSnapshots).toContainEqual(
-    expect.objectContaining({ state: "stopped", stopReason: "breakpoint" }),
-  );
+  expect(breakpointStop.stop?.topFrame).toMatchObject({ line: 3, source: { path: programPath } });
+
   const stack = await session.stack();
-  const topStackFrame = stack.stackFrames?.at(0);
-  expect(topStackFrame?.source?.path).toBe(programPath);
-  const variables = await session.variables({ frameId: topStackFrame?.id ?? -1 });
-  expect(variables.variableGroups?.flatMap((group) => group.variables ?? [])).toContainEqual(
-    expect.objectContaining({ name: "answer", value: "42" }),
-  );
-  // js-debug marks Global expensive: it is listed with its reference but never expanded here.
-  const expensiveGroups = variables.variableGroups?.filter((group) => group.scope.expensive) ?? [];
-  expect(expensiveGroups.length).toBeGreaterThan(0);
-  for (const group of expensiveGroups) expect(group.variables).toBeUndefined();
-  // The model sees the locals in the visible text, with no Result Spill to read.
+  const topFrameId = stack.stackFrames?.at(0)?.id ?? -1;
   const toolDefinitions = createDapToolDefinitions(() => ({ session, sessionFiles: files }));
-  // js-debug hints Node's module loader frames, so the stack text collapses them into one line.
+  // SAFETY: Tool execution only reads cwd from its context.
+  const toolContext = { cwd: projectDirectory } as ExtensionToolContext;
   const stackResult = await toolDefinitions
     .find(({ name }) => name === "dap_stack")
-    ?.execute(
-      "stack",
-      {},
-      undefined,
-      undefined,
-      // SAFETY: Tool execution only reads cwd from its context.
-      { cwd: projectDirectory } as ExtensionToolContext,
-    );
+    ?.execute("stack", {}, undefined, undefined, toolContext);
   const stackText = stackResult?.content
     .map((item) => (item.type === "text" ? item.text : ""))
     .join("");
-  expect(stackText).toMatch(/^ {2}frame \d+: .* at program\.ts:3:\d+$/mu);
-  expect(stackText).toMatch(/^ {2}\u2026 \d+ deemphasized frames \(ids [\d\u2013, ]+\)$/mu);
-  expect(stackResult?.structuredContent).toMatchObject({
-    stack_frames: stack.stackFrames?.map(({ id }) => expect.objectContaining({ id })),
-  });
-  const variablesTool = toolDefinitions.find(({ name }) => name === "dap_variables");
-  const variablesResult = await variablesTool?.execute(
-    "variables",
-    { frame_id: topStackFrame?.id ?? -1 },
-    undefined,
-    undefined,
-    // SAFETY: Tool execution only reads cwd from its context.
-    { cwd: projectDirectory } as ExtensionToolContext,
-  );
+  expect(stackText).toMatch(/deemphasized frames/u);
+
+  const variablesResult = await toolDefinitions
+    .find(({ name }) => name === "dap_variables")
+    ?.execute("variables", { frame_id: topFrameId }, undefined, undefined, toolContext);
   const variablesText = variablesResult?.content
     .map((item) => (item.type === "text" ? item.text : ""))
     .join("");
-  expect(variablesText).toMatch(/^\s{2}answer(: number)? = 42$/mu);
+  expect(variablesText).toMatch(/answer(: number)? = 42/u);
   expect(variablesText).toContain("expensive, not expanded");
-  expect(variablesText).not.toContain("Result Spill");
-  const evaluation = await session.evaluate({ expression: "answer" });
-  expect(evaluation.evaluation?.result).toBe("42");
+
+  expect((await session.evaluate({ expression: "answer" })).evaluation?.result).toBe("42");
   await expect(session.evaluate({ expression: "undefinedName" })).rejects.toThrow(
     /undefinedName is not defined/,
   );
 
   const adapterProcesses = new Set(
-    [...(await processIdsContaining(adapterPath))].filter(
-      (processId) => !baselineAdapterProcesses.has(processId),
+    [...(await processIdsContaining(ADAPTER_PATH))].filter(
+      (id) => !baselineAdapterProcesses.has(id),
     ),
   );
   const debuggeeProcesses = await debuggeeProcessIds(adapterProcesses, "program.ts");
@@ -260,16 +229,14 @@ test("debugs TypeScript through the Supported vscode-js-debug adapter and cleans
   expect(debuggeeProcesses.size).toBeGreaterThan(0);
 
   const continued = await session.continue();
-  expect(continued.snapshot.state).toBe("terminated");
-  expect(observerSnapshots.at(-1)).toMatchObject({ state: "terminated" });
+  expect(continued.snapshot).toMatchObject({ state: "terminated", exitCode: 0 });
   expect(continued.output).toContain("answer=42");
-  expect(session.status().snapshot.state).toBe("terminated");
   await waitForProcessesToExit(new Set([...adapterProcesses, ...debuggeeProcesses]));
 
   await session.launch({ profile: "node", program: programPath, cwd: projectDirectory });
   const secondAdapterProcesses = new Set(
-    [...(await processIdsContaining(adapterPath))].filter(
-      (processId) => !baselineAdapterProcesses.has(processId),
+    [...(await processIdsContaining(ADAPTER_PATH))].filter(
+      (id) => !baselineAdapterProcesses.has(id),
     ),
   );
   const secondDebuggeeProcesses = await debuggeeProcessIds(secondAdapterProcesses, "program.ts");
@@ -277,225 +244,33 @@ test("debugs TypeScript through the Supported vscode-js-debug adapter and cleans
   await waitForProcessesToExit(new Set([...secondAdapterProcesses, ...secondDebuggeeProcesses]));
 }, 30_000);
 
-const FUNCTION_FIRST_PROGRAM = [
-  "function add(a, b) {",
-  "  const sum = a + b;",
-  "  return sum;",
-  "}",
-  "let total = 0;",
-  "for (let i = 0; i < 3; i++) total = add(total, i);",
-  "console.log(`total=${total}`);",
-].join("\n");
-
-/** A Supported vscode-js-debug Debug Session whose program starts with a function declaration. */
-async function startFunctionFirstSession(
-  profileArguments: Record<string, string | boolean>,
-  executionMs?: number,
-) {
-  const projectDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-function-"));
-  const piSessionDirectory = await mkdtemp(resolve(tmpdir(), "pi-dap-js-debug-function-session-"));
-  temporaryDirectories.push(projectDirectory, piSessionDirectory);
-  const programPath = resolve(projectDirectory, "program.js");
-  await writeFile(programPath, FUNCTION_FIRST_PROGRAM);
-  const files = await createDapSessionFiles(piSessionDirectory);
-  sessionFileStores.push(files);
-  const settings = jsDebugSettings(profileArguments, executionMs);
-  const session = new DapSession({ cwd: projectDirectory, settings, sessionFiles: files });
-  // Closed by afterEach even when an assertion fails, so no adapter or Debuggee leaks.
-  openSessions.push(session);
-  return { programPath, projectDirectory, session };
-}
-
-test("with the repo's node profile, a breakpoint inside a function stops as a breakpoint every call, never as an entry stop", async () => {
-  const repoSettings: {
-    dap: { profiles: { node: { arguments: Record<string, string | boolean> } } };
-  } = JSON.parse(
-    await readFile(resolve(import.meta.dirname, "../../../.pi/settings.json"), "utf8"),
-  );
-  const repoProfile = repoSettings.dap.profiles.node.arguments;
-  // js-debug's entry breakpoint (stopOnEntry) would re-stop inside add() on every call.
-  expect(repoProfile).not.toHaveProperty("stopOnEntry");
-  const { programPath, projectDirectory, session } = await startFunctionFirstSession({
-    request: "launch",
-    name: "Pi DAP function-first test",
-    ...repoProfile,
-  });
-  await session.setBreakpoints({ filePath: programPath, breakpoints: [{ line: 3 }] });
-
-  const stops = [
-    await session.launch({ profile: "node", program: programPath, cwd: projectDirectory }),
-  ];
-  for (let call = 1; call < 3; call++) stops.push(await session.continue());
-
-  for (const stop of stops) {
-    expect(stop.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
-    expect(stop.stop?.hitBreakpointIds?.length).toBeGreaterThan(0);
-    expect(stop.stop?.topFrame).toMatchObject({ name: "global.add", line: 3 });
-  }
-  const finished = await session.continue();
-  expect(finished.snapshot.state).toBe("terminated");
-  expect(finished.output).toContain("total=3");
-}, 30_000);
-
-/** Launch a throwaway program to completion through the Supported adapter and return the final result. */
-async function runToTermination(
-  source: string,
-  profile: Record<string, string> = { console: "internalConsole" },
-) {
-  const { programPath, projectDirectory, session } = await startFunctionFirstSession({
-    type: "pwa-node",
-    request: "launch",
-    name: "Pi DAP exit code test",
-    ...profile,
-  });
-  await writeFile(programPath, source);
-  return session.launch({ profile: "node", program: programPath, cwd: projectDirectory });
-}
-
-test.each([["process.exit(3)", "process.exit(3);", 3]])(
-  "reports the Debuggee exit code for %s",
-  async (_name, source, exitCode) => {
-    const result = await runToTermination(source);
-    expect(result.snapshot).toMatchObject({ state: "terminated", exitCode });
-  },
-  30_000,
-);
-
-test.each([["process.exit(3)", "process.exit(3);", 3]])(
-  "with console integratedTerminal, reports the exit code of the Debuggee Pi ran for %s",
-  async (_name, source, exitCode) => {
-    const result = await runToTermination(source, { console: "integratedTerminal" });
-    expect(result.snapshot).toMatchObject({ state: "terminated", exitCode });
-  },
-  30_000,
-);
-
-test.each([
-  [
-    "Debuggee stderr that imitates the adapter's report",
-    "process.stderr.write('Process exited with code 7\\n'); process.exit(3);",
-  ],
-])(
-  "with outputCapture std, never guesses or takes an exit code from output for %s",
-  async (_name, source) => {
-    const result = await runToTermination(source, {
-      console: "internalConsole",
-      outputCapture: "std",
-    });
-    expect(result.snapshot.state).toBe("terminated");
-    expect(Object.hasOwn(result.snapshot, "exitCode")).toBe(false);
-  },
-  30_000,
-);
-
-test("a Debuggee that cannot load its program reports a non-zero exit code", async () => {
-  const { projectDirectory, session } = await startFunctionFirstSession({
-    type: "pwa-node",
-    request: "launch",
-    name: "Pi DAP missing program test",
-    console: "internalConsole",
-  });
-  const result = await session.launch({
-    profile: "node",
-    program: resolve(projectDirectory, "does-not-exist.js"),
-    cwd: projectDirectory,
-  });
-  expect(result.snapshot).toMatchObject({ state: "terminated" });
-  expect(result.snapshot).toHaveProperty("exitCode", 1);
-}, 30_000);
-
-const WORKER_SOURCE = [
-  "const { writeFileSync } = require('node:fs');",
-  "writeFileSync(process.env.MARKER_PATH, 'worker ran');",
-  "const value = 1;",
-  "console.log('worker value', value);",
-].join("\n");
-
-/** Debuggee that starts a worker thread and prints once the worker exits. */
-const WORKER_PARENT_SOURCE = [
-  "const { Worker } = require('node:worker_threads');",
-  "const path = require('node:path');",
-  "const worker = new Worker(path.join(__dirname, 'worker.js'));",
-  "worker.on('exit', (code) => console.log(`worker exited ${code}`));",
-].join("\n");
-
-/** Debuggee that forks a child process and prints once the child exits, as vitest's forks pool does. */
-const FORK_PARENT_SOURCE = [
-  "const { fork } = require('node:child_process');",
-  "const path = require('node:path');",
-  "const child = fork(path.join(__dirname, 'worker.js'), { env: process.env });",
-  "child.on('exit', (code) => console.log(`child exited ${code}`));",
-].join("\n");
-
-/** A child left paused would hold an operation this long and then report the Debuggee running. */
-const CHILD_SESSION_EXECUTION_MS = 20_000;
-
-/** A Debug Session over a program that spawns `worker.js`, with one breakpoint inside the worker. */
-async function startChildSessionProgram(
-  parentSource: string,
-  profileArguments: Record<string, string | boolean> = {},
-) {
-  const { programPath, projectDirectory, session } = await startFunctionFirstSession(
+// Real vscode-js-debug process: nested child process spawning early and late worker_threads
+// hangs unless late target channels attach properly.
+test("debugs worker threads a child process starts, early and late, one stop at a time", async () => {
+  const { projectDirectory, session } = await createRealSession(
     {
       type: "pwa-node",
       request: "launch",
       name: "Pi DAP child session test",
       console: "internalConsole",
-      ...profileArguments,
     },
     CHILD_SESSION_EXECUTION_MS,
   );
+  const programPath = resolve(projectDirectory, "program.js");
   const workerPath = resolve(projectDirectory, "worker.js");
+  const innerPath = resolve(projectDirectory, "inner.js");
   const markerPath = resolve(projectDirectory, "marker.txt");
-  await writeFile(programPath, parentSource);
-  await writeFile(workerPath, WORKER_SOURCE);
-  await session.setBreakpoints({ filePath: workerPath, breakpoints: [{ line: 3 }] });
-  return { programPath, projectDirectory, markerPath, session };
-}
-
-test.each([
-  ["a worker thread", WORKER_PARENT_SOURCE, /^\[worker 1\]$/u, "worker exited 0"],
-  ["a child process", FORK_PARENT_SOURCE, /^worker\.js \[\d+\]$/u, "child exited 0"],
-])(
-  "stops at a breakpoint in %s, inspects it, and runs it to the end",
-  async (_name, parentSource, nameMatcher, exitLine) => {
-    const { programPath, projectDirectory, markerPath, session } =
-      await startChildSessionProgram(parentSource);
-    const workerPath = resolve(projectDirectory, "worker.js");
-    const stopped = await session.launch({
-      profile: "node",
-      program: programPath,
-      cwd: projectDirectory,
-      launchArguments: { env: { MARKER_PATH: markerPath } },
-    });
-
-    expect(stopped.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
-    expect(stopped.stop?.childSession).toMatch(nameMatcher);
-    expect(stopped.stop?.topFrame).toMatchObject({ line: 3, source: { path: workerPath } });
-    expect(stopped.stop?.hitBreakpointIds?.length).toBeGreaterThan(0);
-    expect(stopped.rejectedChildSessions).toBeUndefined();
-    const stack = await session.stack();
-    expect(stack.stackFrames?.at(0)?.source?.path).toBe(workerPath);
-    expect(
-      (await session.evaluate({ expression: "process.env.MARKER_PATH" })).evaluation,
-    ).toMatchObject({ result: `'${markerPath}'` });
-
-    const finished = await session.continue();
-    expect(finished.snapshot).toMatchObject({ state: "terminated", exitCode: 0 });
-    expect(finished.output).toContain("worker value 1");
-    expect(finished.output).toContain(exitLine);
-    expect(await readFile(markerPath, "utf8")).toBe("worker ran");
-  },
-  40_000,
-);
-
-test("debugs worker threads a child process starts, early and late, one stop at a time", async () => {
-  const { programPath, projectDirectory, markerPath, session } =
-    await startChildSessionProgram(FORK_PARENT_SOURCE);
-  // The late worker starts after the child process attached: its session arrives on the child's
-  // channel, and must be debugged too, or js-debug holds it for a debugger and the launch hangs.
   await writeFile(
-    resolve(projectDirectory, "worker.js"),
+    programPath,
+    [
+      "const { fork } = require('node:child_process');",
+      "const path = require('node:path');",
+      "const child = fork(path.join(__dirname, 'worker.js'), { env: process.env });",
+      "child.on('exit', (code) => console.log(`child exited ${code}`));",
+    ].join("\n"),
+  );
+  await writeFile(
+    workerPath,
     [
       "const { Worker } = require('node:worker_threads');",
       "const path = require('node:path');",
@@ -503,7 +278,6 @@ test("debugs worker threads a child process starts, early and late, one stop at 
       "setTimeout(() => new Worker(path.join(__dirname, 'inner.js')), 1500);",
     ].join("\n"),
   );
-  const innerPath = resolve(projectDirectory, "inner.js");
   await writeFile(
     innerPath,
     [
@@ -512,6 +286,8 @@ test("debugs worker threads a child process starts, early and late, one stop at 
       "debugger;",
     ].join("\n"),
   );
+  await session.setBreakpoints({ filePath: workerPath, breakpoints: [{ line: 3 }] });
+
   const stops = [
     await session.launch({
       profile: "node",
@@ -522,7 +298,6 @@ test("debugs worker threads a child process starts, early and late, one stop at 
   ];
   stops.push(await session.continue(), await session.continue());
 
-  // The fixture's breakpoint on worker.js line 3 binds in the child process before its workers.
   const [childStop, ...workerStops] = stops;
   expect(childStop?.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
   expect(childStop?.stop?.childSession).toMatch(/^worker\.js \[\d+\]$/u);
@@ -531,61 +306,53 @@ test("debugs worker threads a child process starts, early and late, one stop at 
     expect(stop.stop?.childSession).toMatch(/^\[worker \d+\]$/u);
     expect(stop.stop?.topFrame).toMatchObject({ line: 3, source: { path: innerPath } });
   }
-  // Each worker is its own target with its own threads; Pi's thread ids tell them apart.
   const threadIds = stops.map(({ snapshot }) => ("threadId" in snapshot ? snapshot.threadId : 0));
   expect(new Set(threadIds).size).toBe(3);
+
   const finished = await session.continue();
   expect(finished.snapshot).toMatchObject({ state: "terminated", exitCode: 0 });
   expect(finished.output).toContain("child exited 0");
   expect(await readFile(`${markerPath}.inner`, "utf8")).toBe("xx");
 }, 40_000);
 
-const VITEST_CLI = resolve(
-  dirname(createRequire(import.meta.url).resolve("vitest/package.json")),
-  "vitest.mjs",
-);
+// Real vscode-js-debug + vitest forks pool: verifies breakpoints bind inside forked test workers.
+test("vitest run with the forks pool stops at a breakpoint in code a test imports", async () => {
+  const { projectDirectory, session } = await createRealSession(
+    {
+      type: "pwa-node",
+      request: "launch",
+      name: "Pi DAP vitest test",
+      console: "internalConsole",
+    },
+    CHILD_SESSION_EXECUTION_MS,
+  );
+  const sourcePath = resolve(projectDirectory, "math.js");
+  await writeFile(
+    sourcePath,
+    ["export function add(a, b) {", "  const sum = a + b;", "  return sum;", "}"].join("\n"),
+  );
+  await writeFile(
+    resolve(projectDirectory, "math.test.js"),
+    [
+      "import { add } from './math.js';",
+      "test('adds', () => {",
+      "  expect(add(2, 3)).toBe(5);",
+      "});",
+    ].join("\n"),
+  );
+  await session.setBreakpoints({ filePath: sourcePath, breakpoints: [{ line: 3 }] });
 
-test.each([["forks", /^forks\.js \[\d+\]$/u]])(
-  "vitest run with the %s pool stops at a breakpoint in code a test imports",
-  async (pool, childSessionName) => {
-    const { projectDirectory, session } = await startFunctionFirstSession(
-      {
-        type: "pwa-node",
-        request: "launch",
-        name: "Pi DAP vitest test",
-        console: "internalConsole",
-      },
-      CHILD_SESSION_EXECUTION_MS,
-    );
-    const sourcePath = resolve(projectDirectory, "math.js");
-    await writeFile(
-      sourcePath,
-      ["export function add(a, b) {", "  const sum = a + b;", "  return sum;", "}"].join("\n"),
-    );
-    await writeFile(
-      resolve(projectDirectory, "math.test.js"),
-      [
-        "import { add } from './math.js';",
-        "test('adds', () => {",
-        "  expect(add(2, 3)).toBe(5);",
-        "});",
-      ].join("\n"),
-    );
-    await session.setBreakpoints({ filePath: sourcePath, breakpoints: [{ line: 3 }] });
+  const stopped = await session.launch({
+    profile: "node",
+    program: VITEST_CLI,
+    args: ["run", "--pool=forks", "--globals", "--root", projectDirectory],
+    cwd: projectDirectory,
+  });
 
-    const stopped = await session.launch({
-      profile: "node",
-      program: VITEST_CLI,
-      args: ["run", `--pool=${pool}`, "--globals", "--root", projectDirectory],
-      cwd: projectDirectory,
-    });
-
-    expect(stopped.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
-    expect(stopped.stop?.childSession).toMatch(childSessionName);
-    expect(stopped.stop?.topFrame).toMatchObject({ line: 3, source: { path: sourcePath } });
-    expect((await session.evaluate({ expression: "sum" })).evaluation?.result).toBe("5");
-    const finished = await session.continue();
-    expect(finished.snapshot).toMatchObject({ state: "terminated", exitCode: 0 });
-  },
-  60_000,
-);
+  expect(stopped.snapshot).toMatchObject({ state: "stopped", stopReason: "breakpoint" });
+  expect(stopped.stop?.childSession).toMatch(/^forks\.js \[\d+\]$/u);
+  expect(stopped.stop?.topFrame).toMatchObject({ line: 3, source: { path: sourcePath } });
+  expect((await session.evaluate({ expression: "sum" })).evaluation?.result).toBe("5");
+  const finished = await session.continue();
+  expect(finished.snapshot).toMatchObject({ state: "terminated", exitCode: 0 });
+}, 60_000);

@@ -49,7 +49,7 @@ const ProbeParameters = Type.Object(
   { additionalProperties: false },
 );
 
-/** Strict like pi-dap's parser: it throws on what the schema rejects, before Pi's validation. */
+/** Strict parser: throws on what the schema rejects, before Pi's validation. */
 function strictProbeArguments(arguments_: unknown) {
   if (!Value.Check(ProbeParameters, arguments_)) {
     throw new Error(`invalid tool arguments: ${JSON.stringify(arguments_)}`);
@@ -58,14 +58,11 @@ function strictProbeArguments(arguments_: unknown) {
 }
 
 interface Run {
-  /** Ordered tool declarations and system prompt exactly as the provider receives them. */
   readonly declared: string;
-  /** What `execute` received for each call, in order. */
   readonly executed: unknown[];
   readonly errors: string[];
 }
 
-/** One real Pi turn sequence; the only scripted collaborator is the external model stream. */
 async function run(
   wrap: boolean,
   calls: readonly ToolCall["arguments"][],
@@ -151,7 +148,6 @@ async function run(
   const declarations: string[] = [];
   const errors: string[] = [];
   session.agent.streamFunction = (currentModel, context) => {
-    // Each run has its own temporary directory, which the system prompt names.
     declarations.push(
       `${getCurrentSystemPrompt(context.messages)}\n${toolDeclarations(getCurrentTools(context.messages))}`.replaceAll(
         cwd,
@@ -184,7 +180,6 @@ async function run(
   await session.bindExtensions({ mode: "rpc" });
   await session.prompt("Go");
   const [declared = ""] = declarations;
-  // Every turn of the session declares the same prefix.
   expect(new Set(declarations).size).toBe(1);
   return { declared, executed, errors: [...new Set(errors)] };
 }
@@ -192,29 +187,20 @@ async function run(
 const WITH_NULLS = [
   { path: "a", depth: null },
   { path: "b", depth: 2, mode: null },
-  { path: "c", depth: null, mode: null },
 ];
-const OMITTED = [{ path: "a" }, { path: "b", depth: 2 }, { path: "c" }];
+const OMITTED = [{ path: "a" }, { path: "b", depth: 2 }];
 
-test.each([
-  { route: "a model tool call", viaScript: false },
-  { route: "a codemode script call", viaScript: true },
-])("$route with null for an optional parameter runs like omitting it", async ({ viaScript }) => {
-  const nulls = await run(true, WITH_NULLS, viaScript);
-  expect(nulls.errors).toEqual([]);
-  expect(nulls.executed).toEqual(OMITTED);
-});
-
-test("wrapping a tool leaves the provider-visible prefix byte-identical", async () => {
+test("wrapping accepts null optional args directly and via codemode while keeping the prefix byte-identical", async () => {
   const before = await run(false, OMITTED, false);
-  const after = await run(true, WITH_NULLS, false);
-  expect(after.declared).toBe(before.declared);
-  // The declaration includes the optional parameters exactly as the bare tool declares them.
-  expect(after.declared).toContain('"depth"');
-  expect(after.declared).not.toContain('"null"');
-
-  // The codemode catalog that scripts read is part of the same declaration.
-  expect(after.declared).toContain("probe");
+  const direct = await run(true, WITH_NULLS, false);
   const scripted = await run(true, WITH_NULLS, true);
-  expect(scripted.declared).toBe(before.declared);
+
+  for (const actual of [direct, scripted]) {
+    expect(actual.errors).toEqual([]);
+    expect(actual.executed).toEqual(OMITTED);
+    expect(actual.declared).toBe(before.declared);
+  }
+  expect(direct.declared).toContain('"depth"');
+  expect(direct.declared).not.toContain('"null"');
+  expect(direct.declared).toContain("probe");
 });

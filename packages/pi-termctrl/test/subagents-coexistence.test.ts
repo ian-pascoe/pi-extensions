@@ -1,18 +1,4 @@
-/**
- * Coexistence with pi-minimal-subagents (plan step 7).
- *
- * The child here is a real in-process Child Agent: it is opened by pi-minimal-subagents'
- * `PiAgentSessionFactory`, exactly as the coordinator does, with its own SessionManager and
- * session id, its own resource loader, and the pi-termctrl extension loaded from settings through
- * jiti (a fresh module instance sharing the process registry on `globalThis`). Only its model
- * stream and the termctrl driver are scripted. The parent is a real Pi session from
- * `createSdkFixture`. Disposing the child runtime is the coordinator's shutdown path
- * (`session_shutdown` with reason `quit`).
- *
- * The child is granted `terminal_start`, which pi-minimal-subagents verifies before the child's
- * `session_start`; pi-termctrl therefore registers its Terminal tools at load. The child starts a
- * Terminal and Background jobs through the replaced `bash`.
- */
+/** Coexistence with pi-minimal-subagents: real in-process child session sharing globalThis registry. */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,11 +108,7 @@ afterEach(async () => {
 
 let PiAgentSessionFactory: new (options: ChildSessionFactoryOptions) => ChildSessionFactory;
 
-/**
- * Importing the sibling package's session module transforms its whole source tree: about a second
- * on an idle machine and several under a cold `vp run verify`. Loading it once here keeps that
- * one-time cost out of the test's timeout. The hook timeout only guards against a hang.
- */
+// Importing the sibling package's session module transforms its tree; keep that one-time cost here.
 beforeAll(async () => {
   // Load the sibling package's source without widening this package's TypeScript rootDir.
   const sessions: {

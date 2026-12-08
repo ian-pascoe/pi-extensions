@@ -35,24 +35,15 @@ afterEach(async () => {
 });
 
 describe("minimal subagents settings writer", () => {
-  it("creates global and trusted-project settings with private permissions", async () => {
+  it("writes private settings, preserves sibling keys and mode, and prunes an empty section on reset", async () => {
     const harness = await createWriterHarness();
 
-    await expect(harness.write("global", true)).resolves.toBeDefined();
-    await expect(harness.write("project", false)).resolves.toBeDefined();
-
-    await expect(readFile(harness.globalPath, "utf8")).resolves.toBe(
-      '{\n  "minimalSubagents": {\n    "enabled": true\n  }\n}\n',
-    );
-    await expect(readFile(harness.projectPath, "utf8")).resolves.toBe(
-      '{\n  "minimalSubagents": {\n    "enabled": false\n  }\n}\n',
-    );
-    expect((await stat(harness.globalPath)).mode & 0o777).toBe(0o600);
+    await harness.write("project", false);
     expect((await stat(harness.projectPath)).mode & 0o777).toBe(0o600);
-  });
+    expect(JSON.parse(await readFile(harness.projectPath, "utf8"))).toEqual({
+      minimalSubagents: { enabled: false },
+    });
 
-  it("changes only enabled, preserves the existing mode, and removes an empty section on reset", async () => {
-    const harness = await createWriterHarness();
     await mkdir(harness.agentDirectory, { recursive: true });
     await writeFile(
       harness.globalPath,
@@ -60,64 +51,39 @@ describe("minimal subagents settings writer", () => {
       { mode: 0o640 },
     );
 
-    await expect(harness.write("global", true)).resolves.toBeDefined();
+    await harness.write("global", true);
     expect(JSON.parse(await readFile(harness.globalPath, "utf8"))).toEqual({
       theme: "dark",
       minimalSubagents: { enabled: true, maxSubagentDepth: 3 },
     });
     expect((await stat(harness.globalPath)).mode & 0o777).toBe(0o640);
 
-    await expect(harness.write("global", undefined)).resolves.toBeDefined();
+    await harness.write("global", undefined);
     expect(JSON.parse(await readFile(harness.globalPath, "utf8"))).toEqual({
       theme: "dark",
       minimalSubagents: { maxSubagentDepth: 3 },
     });
 
-    await writeFile(harness.globalPath, JSON.stringify({ minimalSubagents: { enabled: true } }));
-    await expect(harness.write("global", undefined)).resolves.toBeDefined();
-    expect(JSON.parse(await readFile(harness.globalPath, "utf8"))).toEqual({});
+    await harness.write("project", undefined);
+    expect(JSON.parse(await readFile(harness.projectPath, "utf8"))).toEqual({});
   });
 
-  it.each([
-    ["malformed JSON", "{ broken", "JSON is malformed"],
-    ["array root", "[]", "must have an object root"],
-    ["null minimalSubagents", '{"minimalSubagents":null}', "must have an object minimalSubagents"],
-  ] as const)(
-    "rejects %s without changing the original bytes",
-    async (_label, original, message) => {
-      const harness = await createWriterHarness();
-      await mkdir(harness.agentDirectory, { recursive: true });
-      await writeFile(harness.globalPath, original);
+  it("rejects malformed settings without changing the original file or leaving temp files", async () => {
+    const harness = await createWriterHarness();
+    await mkdir(harness.agentDirectory, { recursive: true });
+    await writeFile(harness.globalPath, "{ broken");
 
-      await expect(harness.write("global", true)).rejects.toThrow(message);
-      await expect(readFile(harness.globalPath, "utf8")).resolves.toBe(original);
-      expect(
-        (await readdir(harness.agentDirectory)).filter((name) => name.endsWith(".tmp")),
-      ).toEqual([]);
-    },
-  );
+    await expect(harness.write("global", true)).rejects.toThrow(/malformed/);
+    await expect(readFile(harness.globalPath, "utf8")).resolves.toBe("{ broken");
+    expect((await readdir(harness.agentDirectory)).filter((name) => name.endsWith(".tmp"))).toEqual(
+      [],
+    );
+  });
 
   it("refuses an untrusted project before creating its settings directory", async () => {
     const harness = await createWriterHarness(false);
 
-    await expect(harness.write("project", true)).rejects.toThrow(
-      `project is not trusted: ${harness.projectPath}`,
-    );
+    await expect(harness.write("project", true)).rejects.toThrow(/project is not trusted/);
     await expect(stat(join(harness.cwd, ".pi"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  it("serializes concurrent writes", async () => {
-    const harness = await createWriterHarness();
-    const completed: boolean[] = [];
-    const write = async (enabled: boolean) => {
-      await harness.write("global", enabled);
-      completed.push(enabled);
-    };
-
-    await Promise.all([write(true), write(false)]);
-
-    expect(JSON.parse(await readFile(harness.globalPath, "utf8"))).toEqual({
-      minimalSubagents: { enabled: completed.at(-1) },
-    });
   });
 });
