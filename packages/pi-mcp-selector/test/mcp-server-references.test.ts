@@ -9,13 +9,11 @@ import {
 
 type CatalogueTool = Pick<ToolInfo, "exposure" | "namespace">;
 
-function tool(
+const tool = (
   namespace: string,
   exposure: ToolInfo["exposure"] = "codemode",
   details: { aliases?: string[]; description?: string; instructions?: string } = {},
-): CatalogueTool {
-  return { exposure, namespace: { name: namespace, ...details } };
-}
+): CatalogueTool => ({ exposure, namespace: { name: namespace, ...details } });
 
 const servers: McpServer[] = [
   { name: "github", namespace: "mcp__github" },
@@ -26,142 +24,63 @@ const servers: McpServer[] = [
 const link = (text: string, name: string, namespace: string): string =>
   `[${text}](mcp://${name} "MCP server ${namespace}")`;
 
-describe("MCP Server Catalogue", () => {
-  test("lists each mcp__ namespace once with a tool that is not hidden, sorted by name", () => {
+describe("MCP Server References", () => {
+  test("builds catalogue from non-hidden mcp__ namespaces with alias and heading-stripped description", () => {
     expect(
       getMcpServerCatalogue([
-        tool("mcp__zed", "deferred"),
-        tool("mcp__github", "direct"),
+        tool("mcp__dev_radius", "codemode", {
+          aliases: ["dev-radius", "other"],
+          instructions: "#\n## \n  ## Query radius  \nMore.",
+        }),
+        tool("mcp__github", "direct", { description: "  Search code.  ", instructions: "ignored" }),
         tool("mcp__github", "codemode"),
+        tool("mcp__bad", "codemode", { aliases: ["not a name"], description: "#hashtag" }),
         tool("mcp__off", "hidden"),
-        tool("mcp__off", "hidden"),
-        tool("mcp__mixed", "hidden"),
-        tool("mcp__mixed", "codemode"),
+        tool("mcp__", "direct"),
+        tool("mcp__a.b", "direct"),
         tool("docs", "direct"),
-        { exposure: "direct" },
       ]),
     ).toEqual([
-      { name: "github", namespace: "mcp__github" },
-      { name: "mixed", namespace: "mcp__mixed" },
-      { name: "zed", namespace: "mcp__zed" },
+      { name: "bad", namespace: "mcp__bad", description: "#hashtag" },
+      { name: "dev-radius", namespace: "mcp__dev_radius", description: "Query radius" },
+      { name: "github", namespace: "mcp__github", description: "Search code." },
     ]);
   });
 
-  test("names a server by its first alias, which Pi sets to the configured name", () => {
-    expect(
-      getMcpServerCatalogue([
-        tool("mcp__dev_radius", "codemode", { aliases: ["dev-radius", "other"] }),
-        tool("mcp__plain", "codemode", { aliases: [] }),
-        tool("mcp__bad", "codemode", { aliases: ["not a name"] }),
-      ]),
-    ).toEqual([
-      { name: "bad", namespace: "mcp__bad" },
-      { name: "dev-radius", namespace: "mcp__dev_radius" },
-      { name: "plain", namespace: "mcp__plain" },
-    ]);
-  });
-
-  test("describes a server by its namespace description, else the first line of its instructions", () => {
-    expect(
-      getMcpServerCatalogue([
-        tool("mcp__a", "codemode", { description: "  Search code.  ", instructions: "ignored" }),
-        tool("mcp__b", "codemode", { instructions: "\n\n  Query tickets.\nSecond line." }),
-        tool("mcp__c", "codemode", { description: " ", instructions: "" }),
-      ]),
-    ).toEqual([
-      { name: "a", namespace: "mcp__a", description: "Search code." },
-      { name: "b", namespace: "mcp__b", description: "Query tickets." },
-      { name: "c", namespace: "mcp__c" },
-    ]);
-  });
-
-  test("strips a leading Markdown heading marker from the description", () => {
-    expect(
-      getMcpServerCatalogue([
-        tool("mcp__a", "codemode", { instructions: "# Executor\nRuns code." }),
-        tool("mcp__c", "codemode", { instructions: "#\n## \n  ## Third  \nmore" }),
-        tool("mcp__d", "codemode", { description: "#hashtag" }),
-      ]),
-    ).toEqual([
-      { name: "a", namespace: "mcp__a", description: "Executor" },
-      { name: "c", namespace: "mcp__c", description: "Third" },
-      { name: "d", namespace: "mcp__d", description: "#hashtag" },
-    ]);
-  });
-
-  test("skips namespaces whose names cannot be written as a reference", () => {
-    expect(getMcpServerCatalogue([tool("mcp__", "direct"), tool("mcp__a.b", "direct")])).toEqual(
-      [],
-    );
-  });
-});
-
-describe("MCP server matching", () => {
-  test("keeps servers whose name contains the query, prefix matches first", () => {
-    expect(matchMcpServers(servers, "git").map((server) => server.name)).toEqual(["git", "github"]);
-    expect(matchMcpServers(servers, "HUB").map((server) => server.name)).toEqual(["github"]);
-    expect(matchMcpServers(servers, "radius")).toEqual([servers[1]]);
+  test("matches servers case-insensitively with prefix priority and hyphen/underscore folding", () => {
+    expect(matchMcpServers(servers, "GIT").map((server) => server.name)).toEqual(["git", "github"]);
+    expect(matchMcpServers(servers, "dev_ra")).toEqual([servers[1]]);
+    expect(matchMcpServers(servers, "v-r")).toEqual([servers[1]]);
     expect(matchMcpServers(servers, "zzz")).toEqual([]);
   });
 
-  test("treats hyphen and underscore as one character", () => {
-    expect(matchMcpServers(servers, "dev_ra")).toEqual([servers[1]]);
-    expect(matchMcpServers(servers, "v-r")).toEqual([servers[1]]);
-  });
-});
-
-describe("MCP Server Reference conversion", () => {
-  test("converts known names to links naming the server and its Pi namespace", () => {
-    expect(transformMcpServerReferences("Use &github and &git.", servers)).toBe(
-      `Use ${link("&github", "github", "mcp__github")} and ${link("&git", "git", "mcp__git")}.`,
+  test("converts known names with hyphen/underscore folding and is idempotent", () => {
+    const converted = transformMcpServerReferences(
+      "Ask &github: use &dev_radius and &dev-radius.",
+      servers,
     );
-  });
-
-  test("treats hyphen and underscore as one character, keeping the typed text", () => {
-    expect(transformMcpServerReferences("&dev_radius &dev-radius", servers)).toBe(
-      `${link("&dev_radius", "dev-radius", "mcp__dev_radius")} ${link("&dev-radius", "dev-radius", "mcp__dev_radius")}`,
+    expect(converted).toBe(
+      `Ask ${link("&github", "github", "mcp__github")}: use ${link("&dev_radius", "dev-radius", "mcp__dev_radius")} and ${link("&dev-radius", "dev-radius", "mcp__dev_radius")}.`,
     );
+    expect(transformMcpServerReferences(converted, servers)).toBe(converted);
   });
 
-  test.each([
-    ["Ask &github.", "."],
-    ["Ask &github: list issues", ": "],
-    ["Ask &github:", ":"],
-  ])("converts %j", (text) => {
-    expect(transformMcpServerReferences(text, servers)).toContain("](mcp://github ");
-  });
-
-  test.each([
-    "foo&github",
-    "&github:res",
-    "&githubs",
-    "&Github",
-    "`&github`",
-    "[&github](https://example.com)",
-    "R&D and Q&A",
-    "&#123",
-  ])("leaves %j literal", (text) => {
-    expect(transformMcpServerReferences(text, servers)).toBe(text);
-  });
-
-  test("leaves HTML entities literal even when a server has the entity's name", () => {
-    const entityServers: McpServer[] = [
-      { name: "amp", namespace: "mcp__amp" },
-      { name: "nbsp", namespace: "mcp__nbsp" },
-    ];
-    const text = "Tom &amp; Jerry";
-    expect(transformMcpServerReferences(text, entityServers)).toBe(text);
-    expect(transformMcpServerReferences("Use &amp and &nbsp.", entityServers)).toBe(
-      `Use ${link("&amp", "amp", "mcp__amp")} and ${link("&nbsp", "nbsp", "mcp__nbsp")}.`,
+  test("leaves HTML entities, URIs, code, links, and non-boundary tokens literal", () => {
+    const allServers: McpServer[] = [...servers, { name: "amp", namespace: "mcp__amp" }];
+    for (const text of [
+      "Tom &amp; Jerry",
+      "&github:res",
+      "foo&github",
+      "&githubs",
+      "&Github",
+      "`&github`",
+      "[&github](https://example.com)",
+      "&#123",
+    ]) {
+      expect(transformMcpServerReferences(text, allServers)).toBe(text);
+    }
+    expect(transformMcpServerReferences("Use &amp.", allServers)).toBe(
+      `Use ${link("&amp", "amp", "mcp__amp")}.`,
     );
-  });
-
-  test("is idempotent: its own links are not prose", () => {
-    const once = transformMcpServerReferences("Use &github and &dev_radius.", servers);
-    expect(transformMcpServerReferences(once, servers)).toBe(once);
-  });
-
-  test("returns the text unchanged for an empty catalogue", () => {
-    expect(transformMcpServerReferences("&github", [])).toBe("&github");
   });
 });

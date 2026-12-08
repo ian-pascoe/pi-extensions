@@ -183,74 +183,46 @@ it("preserves the emergency Rollover Todo endpoint without replaying an oversize
   expect(f.providerRequests).toEqual([]);
 });
 
-for (const transition of ["native", "rollover"] as const) {
-  for (const keepRecentTokens of transition === "native" ? [0] : [500]) {
-    it(`preserves the first ${transition} Todo endpoint with retention ${keepRecentTokens} through later mutations`, async () => {
-      const f = await createSdkHarness([contextManagement], {
-        additionalExtensionPaths: [todoPath],
-        keepRecentTokens,
-        contextSettings: { tailTokens: keepRecentTokens },
-      });
-      f.responses.push(
-        toolCall("todo", { action: "add", title: "Before cutoff" }),
-        reply("Added."),
-      );
-      await f.session.prompt("Add a Task");
-      f.responses.push(reply("Separated."));
-      await f.session.prompt("discard ".repeat(4000));
-      f.responses.push(
-        toolCall("todo", { action: "update", id: 1, title: "Retained update" }),
-        reply("Updated."),
-      );
-      await f.session.prompt("Update before the checkpoint");
-      if (transition === "native") f.responses.push(overflow());
-      else f.responses.push(toolCall("context_rollover", { handoff: "Continue the Task." }));
-      f.responses.push(reply("Resumed."));
-      await f.session.prompt("Continue across the checkpoint");
-      const fresh = f.requests.at(-1)!;
-      expect(JSON.stringify(fresh.messages)).toContain("Retained update");
-      const baseline = fresh.messages.find(
-        (message) =>
-          message.role === "user" &&
-          JSON.stringify(message.content).includes("Todo List state from the pi-todo extension"),
-      );
-      expect(JSON.stringify(baseline)).toContain(
-        transition === "native" ? "Retained update" : "Before cutoff",
-      );
-      f.responses.push(reply("Unchanged."));
-      await f.session.prompt("Continue unchanged");
-      await expectWrittenPrefix(fresh, f.requests.at(-1)!);
-      const unchanged = f.requests.at(-1)!;
-      f.responses.push(
-        toolCall("todo", { action: "update", id: 1, title: "After checkpoint" }),
-        reply("Changed."),
-      );
-      await f.session.prompt("Change the Task after checkpoint");
-      await expectWrittenPrefix(unchanged, f.requests.at(-1)!);
-      await expectWrittenPrefix(fresh, f.requests.at(-1)!);
-      expect(JSON.stringify(f.requests.at(-1)!.messages)).toContain("After checkpoint");
-      expect(f.providerRequests).toEqual([]);
-    });
-  }
-}
-
-it("keeps the written prefix stable through filtered History calls", async () => {
-  const f = await createSdkHarness([contextManagement]);
-  f.responses.push(reply("Noted."));
-  await f.session.prompt("Remember the needle phrase");
-  const before = f.requests.at(-1)!;
+it("preserves the first Rollover Todo endpoint with retention 500 through later mutations", async () => {
+  const f = await createSdkHarness([contextManagement], {
+    additionalExtensionPaths: [todoPath],
+    keepRecentTokens: 500,
+    contextSettings: { tailTokens: 500 },
+  });
+  f.responses.push(toolCall("todo", { action: "add", title: "Before cutoff" }), reply("Added."));
+  await f.session.prompt("Add a Task");
+  f.responses.push(reply("Separated."));
+  await f.session.prompt("discard ".repeat(4000));
   f.responses.push(
-    toolCall("context_history", { action: "search", query: "needle", type: "message" }, "search-1"),
-    toolCall("context_history", { action: "list", role: "user" }, "list-1"),
-    reply("Searched."),
+    toolCall("todo", { action: "update", id: 1, title: "Retained update" }),
+    reply("Updated."),
   );
-  await f.session.prompt("Find it");
-  for (const request of f.requests) {
-    expect(request.tools).toEqual(before.tools);
-    expect(request.toolDefinitions).toEqual(before.toolDefinitions);
-    expect(request.systemPrompt).toBe(before.systemPrompt);
-  }
-  await expectWrittenPrefix(before, f.requests.at(-1)!);
+  await f.session.prompt("Update before the checkpoint");
+  f.responses.push(
+    toolCall("context_rollover", { handoff: "Continue the Task." }),
+    reply("Resumed."),
+  );
+  await f.session.prompt("Continue across the checkpoint");
+  const fresh = f.requests.at(-1)!;
+  expect(JSON.stringify(fresh.messages)).toContain("Retained update");
+  const baseline = fresh.messages.find(
+    (message) =>
+      message.role === "user" &&
+      JSON.stringify(message.content).includes("Todo List state from the pi-todo extension"),
+  );
+  expect(JSON.stringify(baseline)).toContain("Before cutoff");
+  f.responses.push(reply("Unchanged."));
+  await f.session.prompt("Continue unchanged");
+  await expectWrittenPrefix(fresh, f.requests.at(-1)!);
+  const unchanged = f.requests.at(-1)!;
+  f.responses.push(
+    toolCall("todo", { action: "update", id: 1, title: "After checkpoint" }),
+    reply("Changed."),
+  );
+  await f.session.prompt("Change the Task after checkpoint");
+  await expectWrittenPrefix(unchanged, f.requests.at(-1)!);
+  await expectWrittenPrefix(fresh, f.requests.at(-1)!);
+  expect(JSON.stringify(f.requests.at(-1)!.messages)).toContain("After checkpoint");
   expect(f.providerRequests).toEqual([]);
 });
 

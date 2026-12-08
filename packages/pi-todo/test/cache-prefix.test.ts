@@ -1,9 +1,8 @@
 /**
- * Cache proof: real Pi sessions run offline with only the model stream scripted. Each captured
- * request holds the ordered messages exactly as Pi hands them to the provider, so a later
- * request must begin with the byte-identical serialized history of the earlier one, and one tool
- * group must contribute exactly one labelled Todo List snapshot.
+ * Offline SDK proofs for pi-todo: byte-identical prompt/history prefixes across turns, modes,
+ * and reloads; real disk-write quarantine; and selected-branch restoration across tree nav/fork.
  */
+import { chmodSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,52 +25,45 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
-  type AgentSession,
+  type ExtensionError,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, test } from "vite-plus/test";
+import { recordToolOutputs } from "@ian-pascoe/pi-utils/tool-testing";
+import { describe, expect, onTestFinished, test } from "vite-plus/test";
 import piTodoExtension from "../src/index.js";
 import { TODO_PROMPT_GUIDELINE, TODO_PROMPT_SNIPPET } from "../src/pi-todo-extension.js";
 
 const SNAPSHOT_HEADER = "Todo List state from the pi-todo extension (not a user message):";
 
 interface CapturedRequest {
-  readonly isFirstRequest: boolean;
   readonly systemPrompt: string;
   readonly tools: string;
   readonly messages: Message[];
 }
 
-interface Fixture {
-  readonly session: AgentSession;
-  readonly requests: CapturedRequest[];
-  readonly responses: AssistantMessage[];
-}
-
-const directories: string[] = [];
-const sessions: AgentSession[] = [];
-
-afterEach(async () => {
-  for (const session of sessions.splice(0)) session.dispose();
-  await Promise.all(
-    directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
-  );
-});
-
 async function createFixture({
   systemPrompt = () => "Standing instructions: answer with the shortest correct turn.",
+  manager,
+  codemode = false,
 }: {
-  /** Read on every reload; `null` keeps Pi's default prompt. */
   systemPrompt?: (() => string) | null;
-} = {}): Promise<Fixture> {
+  manager?: SessionManager;
+  codemode?: boolean;
+} = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-todo-sdk-"));
-  directories.push(cwd);
+  onTestFinished(() => rm(cwd, { recursive: true, force: true }));
   const agentDir = join(cwd, "agent");
-  const settingsManager = SettingsManager.inMemory({
-    retry: { enabled: false },
-    compaction: { enabled: false },
-    codemode: { mode: "on" },
-    defaultTools: ["read", "bash", "edit", "write", "codemode"],
-  });
+  const sessionManager = manager ?? SessionManager.create(cwd, join(cwd, "sessions"));
+  const settingsManager = SettingsManager.inMemory(
+    codemode
+      ? {
+          retry: { enabled: false },
+          compaction: { enabled: false },
+          codemode: { mode: "on" },
+          defaultTools: ["read", "bash", "edit", "write", "codemode"],
+        }
+      : { retry: { enabled: false }, compaction: { enabled: false } },
+  );
+  const toolOutputs = recordToolOutputs((name) => session.getToolDefinition(name));
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -81,14 +73,17 @@ async function createFixture({
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: [createCodemodeExtension(), piTodoExtension],
+    extensionFactories: [
+      ...(codemode ? [createCodemodeExtension()] : []),
+      piTodoExtension,
+      toolOutputs.extension,
+    ],
     systemPromptOverride: (base) => (systemPrompt ? systemPrompt() : base),
   });
   await loader.reload();
   const errors = loader.getExtensions().errors;
   if (errors.length > 0) throw new Error(`extension load failed: ${JSON.stringify(errors)}`);
 
-  const model = getModel("anthropic", "claude-sonnet-4-5");
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsStore: new InMemoryModelsStore(),
@@ -96,23 +91,26 @@ async function createFixture({
     allowModelNetwork: false,
   });
   await modelRuntime.setRuntimeApiKey("anthropic", "TEST-NOT-A-REAL-KEY");
-  const { session } = await createAgentSession({
+  const sessionOptions = {
     cwd,
     agentDir,
-    model,
+    model: getModel("anthropic", "claude-sonnet-4-5"),
     modelRuntime,
     resourceLoader: loader,
-    sessionManager: SessionManager.create(cwd, join(cwd, "sessions")),
+    sessionManager,
     settingsManager,
-  });
-  sessions.push(session);
+  };
+  const { session } = await createAgentSession(
+    codemode ? sessionOptions : { ...sessionOptions, noTools: "builtin" },
+  );
+  onTestFinished(() => session.dispose());
+  onTestFinished(() => toolOutputs.check());
 
   const requests: CapturedRequest[] = [];
   const responses: AssistantMessage[] = [];
   session.agent.streamFunction = (currentModel, context, requestOptions) => {
     requestOptions?.signal?.throwIfAborted();
     requests.push({
-      isFirstRequest: requests.length === 0,
       systemPrompt: getCurrentSystemPrompt(context.messages),
       tools: JSON.stringify(getCurrentTools(context.messages)),
       messages: structuredClone(context.messages),
@@ -135,33 +133,25 @@ async function createFixture({
     });
     return stream;
   };
-  await session.bindExtensions({ mode: "rpc" });
-  return { session, requests, responses };
+  const extensionErrors: ExtensionError[] = [];
+  await session.bindExtensions({ mode: "rpc", onError: (error) => extensionErrors.push(error) });
+  return { cwd, manager: sessionManager, session, requests, responses, extensionErrors };
 }
 
-function toolCalls(...calls: Array<ReturnType<typeof fauxToolCall>>): AssistantMessage {
-  return fauxAssistantMessage(calls, { stopReason: "toolUse" });
-}
+const toolCalls = (...calls: Array<ReturnType<typeof fauxToolCall>>): AssistantMessage =>
+  fauxAssistantMessage(calls, { stopReason: "toolUse" });
 
-/** Text of a hidden snapshot after Pi converts it to a provider-facing user message. */
-function messageText(message: Message | undefined): string {
-  return message?.role === "user" && Array.isArray(message.content)
+const messageText = (message: Message | undefined): string =>
+  message?.role === "user" && Array.isArray(message.content)
     ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
     : "";
-}
 
-function snapshotIndexes(messages: readonly Message[]): number[] {
-  return messages.flatMap((message, index) =>
-    message.role === "user" && messageText(message).startsWith(SNAPSHOT_HEADER) ? [index] : [],
-  );
-}
+const snapshotTexts = (messages: readonly Message[]): string[] =>
+  messages.flatMap((message) => {
+    const text = messageText(message);
+    return text.startsWith(SNAPSHOT_HEADER) ? [text] : [];
+  });
 
-/**
- * The earlier request's ordered messages begin the later request, byte for byte. The one exception
- * is the leading system message: Pi re-serializes it with the same value but a different key order
- * the first time it rebuilds the context after a persisted turn, which can fall on any request
- * pair, so it is compared structurally.
- */
 function expectByteIdenticalPrefix(
   earlier: CapturedRequest,
   later: CapturedRequest,
@@ -177,8 +167,8 @@ function expectByteIdenticalPrefix(
   expect(later.tools).toBe(earlier.tools);
 }
 
-describe("static Todo prompt guidance", () => {
-  test("Pi's default system prompt lists the tool and its guideline, unchanged through mutations", async () => {
+describe("Todo cache prefix stability", () => {
+  test("default prompt, full-list group, partial update, and unchanged turn keep a byte-identical prefix", async () => {
     const { session, requests, responses } = await createFixture({ systemPrompt: null });
     responses.push(
       toolCalls(
@@ -190,45 +180,18 @@ describe("static Todo prompt guidance", () => {
     );
     await session.prompt("Plan and advance");
     await session.prompt("Anything else?");
+
     expect(requests).toHaveLength(4);
     expect(requests[0]!.systemPrompt).toContain(`- todo: ${TODO_PROMPT_SNIPPET}`);
     expect(requests[0]!.systemPrompt).toContain(`- ${TODO_PROMPT_GUIDELINE}`);
-    for (let index = 1; index < requests.length; index++)
+    expect(requests.map((request) => snapshotTexts(request.messages).length)).toEqual([0, 0, 1, 1]);
+    for (let index = 1; index < requests.length; index++) {
       expectByteIdenticalPrefix(requests[index - 1]!, requests[index]!);
-  }, 30_000);
-});
-
-describe("one Todo List snapshot per tool group", () => {
-  test("a codemode script with several todo calls projects one labelled snapshot after its result", async () => {
-    const { session, requests, responses } = await createFixture();
-    responses.push(
-      toolCalls(
-        fauxToolCall("codemode", {
-          code: [
-            'await tools.todo({ action: "add", title: "Write tests" });',
-            'await tools.todo({ action: "add", title: "Ship it" });',
-            'await tools.todo({ action: "update", id: 1, status: "active" });',
-            'await tools.todo({ action: "update", id: 1, status: "completed" });',
-            'await tools.todo({ action: "update", id: 2, status: "active" });',
-            "return 5;",
-          ].join("\n"),
-        }),
-      ),
-      fauxAssistantMessage("Script done."),
-    );
-    await session.prompt("Plan the work");
-    expect(requests).toHaveLength(2);
-    const messages = requests[1]!.messages;
-    const indexes = snapshotIndexes(messages);
-    expect(indexes).toHaveLength(1);
-    const snapshot = messages[indexes[0]!];
-    expect(messageText(snapshot)).toBe(`${SNAPSHOT_HEADER}\n[x] #1 Write tests\n[>] #2 Ship it`);
-    expect(messages[indexes[0]! - 1]).toMatchObject({ role: "toolResult", toolName: "codemode" });
-    expect(indexes[0]).toBe(messages.length - 1);
+    }
   }, 30_000);
 
-  test("earlier projected messages stay byte-identical across later requests and groups", async () => {
-    const { session, requests, responses } = await createFixture();
+  test("codemode and direct multi-call groups each project one snapshot and preserve earlier prefixes", async () => {
+    const { session, requests, responses } = await createFixture({ codemode: true });
     responses.push(
       toolCalls(
         fauxToolCall("codemode", {
@@ -236,7 +199,6 @@ describe("one Todo List snapshot per tool group", () => {
         }),
       ),
       fauxAssistantMessage("Planned."),
-      // A routine "complete #1, start #2" group of direct calls, separate from the script.
       toolCalls(
         fauxToolCall("todo", { action: "update", id: 1, status: "completed" }, { id: "direct-1" }),
         fauxToolCall("todo", { action: "update", id: 2, status: "active" }, { id: "direct-2" }),
@@ -247,119 +209,148 @@ describe("one Todo List snapshot per tool group", () => {
     await session.prompt("Plan");
     await session.prompt("Advance");
     await session.prompt("Anything else?");
-    expect(requests).toHaveLength(5);
 
-    const snapshotsOf = (request: CapturedRequest) =>
-      snapshotIndexes(request.messages).map((index) => messageText(request.messages[index]));
-    expect(snapshotsOf(requests[1]!)).toEqual([`${SNAPSHOT_HEADER}\n[ ] #1 First\n[ ] #2 Second`]);
-    // The later request keeps the first group's snapshot and adds exactly one for the second group.
-    expect(snapshotsOf(requests[3]!)).toEqual([
+    expect(requests).toHaveLength(5);
+    expect(snapshotTexts(requests[1]!.messages)).toEqual([
+      `${SNAPSHOT_HEADER}\n[ ] #1 First\n[ ] #2 Second`,
+    ]);
+    expect(snapshotTexts(requests[3]!.messages)).toEqual([
       `${SNAPSHOT_HEADER}\n[ ] #1 First\n[ ] #2 Second`,
       `${SNAPSHOT_HEADER}\n[x] #1 First\n[>] #2 Second`,
     ]);
-    expect(snapshotsOf(requests[4]!)).toEqual(snapshotsOf(requests[3]!));
-
-    for (let index = 1; index < requests.length; index++)
+    expect(snapshotTexts(requests[4]!.messages)).toEqual(snapshotTexts(requests[3]!.messages));
+    for (let index = 1; index < requests.length; index++) {
       expectByteIdenticalPrefix(requests[index - 1]!, requests[index]!);
-  }, 30_000);
-
-  test("a full-list group, a partial update group and an unchanged turn keep a byte-identical prefix", async () => {
-    const { session, requests, responses } = await createFixture();
-    responses.push(
-      toolCalls(
-        fauxToolCall(
-          "todo",
-          { action: "add", tasks: [{ title: "One" }, { title: "Two" }] },
-          { id: "full" },
-        ),
-      ),
-      fauxAssistantMessage("Planned."),
-      toolCalls(
-        fauxToolCall("todo", { action: "update", id: 1, status: "completed" }, { id: "partial" }),
-      ),
-      fauxAssistantMessage("Advanced."),
-      fauxAssistantMessage("Unchanged."),
-    );
-    await session.prompt("Plan");
-    await session.prompt("Advance");
-    await session.prompt("Anything else?");
-    expect(requests).toHaveLength(5);
-    const counts = requests.map((request) => snapshotIndexes(request.messages).length);
-    expect(counts).toEqual([0, 0, 0, 1, 1]);
-    expect(messageText(requests[4]!.messages[snapshotIndexes(requests[4]!.messages)[0]!])).toBe(
-      `${SNAPSHOT_HEADER}\n[x] #1 One\n[ ] #2 Two`,
-    );
-    for (let index = 1; index < requests.length; index++)
-      expectByteIdenticalPrefix(requests[index - 1]!, requests[index]!);
-  }, 30_000);
-
-  test("a codemode script whose output hides the list still projects one snapshot and keeps the prefix", async () => {
-    const { session, requests, responses } = await createFixture();
-    responses.push(
-      toolCalls(
-        fauxToolCall("codemode", {
-          code: [
-            'await tools.todo({ action: "add", title: "Write tests" });',
-            'const list = await tools.todo({ action: "list" });',
-            "return list.tasks.length;",
-          ].join("\n"),
-        }),
-      ),
-      fauxAssistantMessage("Planned."),
-      fauxAssistantMessage("Unchanged."),
-    );
-    await session.prompt("Plan");
-    await session.prompt("Anything else?");
-    expect(requests).toHaveLength(3);
-    for (const request of requests.slice(1)) {
-      const indexes = snapshotIndexes(request.messages);
-      expect(indexes).toHaveLength(1);
-      expect(messageText(request.messages[indexes[0]!])).toBe(
-        `${SNAPSHOT_HEADER}\n[ ] #1 Write tests`,
-      );
     }
-    for (let index = 1; index < requests.length; index++)
-      expectByteIdenticalPrefix(requests[index - 1]!, requests[index]!);
   }, 30_000);
-});
 
-describe("system prompt changes after a Todo List snapshot", () => {
-  test("a changed prompt arrives after the history and the projected request keeps its prefix", async () => {
+  test("system prompt change on reload arrives after history while keeping the projected prefix", async () => {
     let prompt = "Standing instructions: work in the first checkout.";
     const { session, requests, responses } = await createFixture({ systemPrompt: () => prompt });
     responses.push(
       toolCalls(
-        fauxToolCall(
-          "todo",
-          { action: "add", tasks: [{ title: "One" }, { title: "Two" }] },
-          { id: "full" },
-        ),
+        fauxToolCall("todo", { action: "add", tasks: [{ title: "One" }, { title: "Two" }] }),
       ),
       fauxAssistantMessage("Planned."),
-      toolCalls(
-        fauxToolCall("todo", { action: "update", id: 1, status: "completed" }, { id: "partial" }),
-      ),
+      toolCalls(fauxToolCall("todo", { action: "update", id: 1, status: "completed" })),
       fauxAssistantMessage("Advanced."),
       fauxAssistantMessage("Moved."),
     );
     await session.prompt("Plan");
     await session.prompt("Advance");
-    // Like moving the session to another worktree: only the prompt text changes.
     prompt = "Standing instructions: work in the second checkout.";
     await session.reload();
     await session.prompt("Continue here");
-    expect(requests).toHaveLength(5);
+
     const before = requests[3]!;
     const after = requests[4]!;
-    expect(snapshotIndexes(before.messages)).toHaveLength(1);
-
+    expect(snapshotTexts(before.messages)).toHaveLength(1);
     expectByteIdenticalPrefix(before, after, { samePrompt: false });
-    const update = after.messages
-      .slice(before.messages.length)
-      .find((message) => message.role === "system");
-    expect(update).toBeDefined();
     expect(after.systemPrompt).toContain("work in the second checkout");
     expect(after.messages.filter((message) => message.role === "system")).toHaveLength(2);
     // Timeout: five model requests and a reload through a real session, beyond the 20 s default.
   }, 30_000);
+});
+
+describe("Todo SDK durability and branching", () => {
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "quarantines a failed Todo write while disk reopen keeps the acknowledged history",
+    async () => {
+      const f = await createFixture();
+      f.responses.push(
+        toolCalls(fauxToolCall("todo", { action: "add", title: "Acknowledged Task A" })),
+        fauxAssistantMessage("Saved."),
+      );
+      await f.session.prompt("Start session");
+      const acknowledged = f.manager
+        .getBranch()
+        .find((entry) => entry.type === "custom" && entry.customType === "pi-todo-state");
+      const file = f.manager.getSessionFile();
+      if (!acknowledged || !file) throw new Error("Missing acknowledged state or session file");
+
+      const append = f.manager.appendCustomEntry.bind(f.manager);
+      let appendFailure: unknown;
+      f.manager.appendCustomEntry = (customType, data) => {
+        if (customType !== "pi-todo-state") return append(customType, data);
+        chmodSync(file, 0o400);
+        try {
+          return append(customType, data);
+        } catch (error) {
+          appendFailure = error;
+          throw error;
+        } finally {
+          chmodSync(file, 0o600);
+        }
+      };
+      f.responses.push(
+        toolCalls(fauxToolCall("todo", { action: "add", title: "Unacknowledged Task" })),
+      );
+      await f.session.prompt("Attempt failing write");
+      expect(appendFailure).toMatchObject({ code: "EACCES" });
+
+      f.manager.appendCustomEntry = append;
+      await f.session.prompt("Quarantined turn");
+      await f.session.reload();
+      await f.session.prompt("Still quarantined after reload");
+      expect(f.requests).toHaveLength(3);
+      expect(f.extensionErrors).toContainEqual(
+        expect.objectContaining({
+          event: "session_start",
+          error: expect.stringContaining("Todo is disabled in this loaded session"),
+        }),
+      );
+
+      const reopened = await createFixture({ manager: SessionManager.open(file) });
+      reopened.responses.push(fauxAssistantMessage("Restored."));
+      await reopened.session.prompt("Continue");
+      const restored = snapshotTexts(reopened.requests[0]!.messages);
+      expect(restored).toEqual([`${SNAPSHOT_HEADER}\n[ ] #1 Acknowledged Task A`]);
+    },
+  );
+
+  test("restores selected-branch Tasks through tree navigation, reload, resume, and fork without duplicate snapshots", async () => {
+    const f = await createFixture();
+    f.responses.push(
+      toolCalls(fauxToolCall("todo", { action: "add", title: "Selected Task" })),
+      fauxAssistantMessage("Added."),
+    );
+    await f.session.prompt("Add Task");
+    const firstLeaf = f.manager.getLeafId();
+    if (!firstLeaf) throw new Error("Missing branch leaf");
+    const original = snapshotTexts(f.requests[1]!.messages);
+
+    f.responses.push(
+      toolCalls(fauxToolCall("todo", { action: "update", id: 1, title: "Abandoned sibling Task" })),
+      fauxAssistantMessage("Updated."),
+    );
+    await f.session.prompt("Update on sibling");
+    await f.session.navigateTree(firstLeaf, { summarize: false });
+    await f.session.reload();
+    f.responses.push(
+      toolCalls(fauxToolCall("todo", { action: "list" })),
+      fauxAssistantMessage("Restored."),
+    );
+    await f.session.prompt("List after reload");
+    expect(snapshotTexts(f.requests.at(-1)!.messages)).toEqual(original);
+    expect(JSON.stringify(f.requests.at(-1)!.messages.at(-1))).toContain("Selected Task");
+    expect(JSON.stringify(f.requests.at(-1)!.messages)).not.toContain("Abandoned sibling Task");
+
+    const file = f.manager.getSessionFile();
+    if (!file) throw new Error("Missing session file");
+    for (const manager of [
+      SessionManager.open(file),
+      SessionManager.forkFrom(file, f.cwd, f.cwd),
+    ]) {
+      const restored = await createFixture({ manager });
+      restored.responses.push(
+        toolCalls(fauxToolCall("todo", { action: "list" })),
+        fauxAssistantMessage("Inherited."),
+      );
+      await restored.session.prompt("List inherited");
+      expect(snapshotTexts(restored.requests[1]!.messages)).toEqual(original);
+      expect(JSON.stringify(restored.requests[1]!.messages.at(-1))).toContain("Selected Task");
+      expect(restored.extensionErrors).toEqual([]);
+    }
+    expect(f.extensionErrors).toEqual([]);
+  });
 });

@@ -13,12 +13,7 @@ const listing = (...numbers: number[]): IssueListing => ({
 });
 const failure: IssueListing = { ok: false, reason: "unavailable" };
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-}
-
-function deferred<T>(): Deferred<T> {
+function deferred<T>() {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((done) => {
     resolve = done;
@@ -27,57 +22,44 @@ function deferred<T>(): Deferred<T> {
 }
 
 describe("RecentIssues", () => {
-  test("serves a loaded listing until it expires", async () => {
+  test("caches listings until ttlMs and failures until failureTtlMs", async () => {
     let now = 1_000;
     let loads = 0;
-    const cache = new RecentIssues({ now: () => now, ttlMs: 300_000 });
-    const load = async (): Promise<IssueListing> => listing(++loads);
+    const cache = new RecentIssues({ now: () => now, ttlMs: 300_000, failureTtlMs: 30_000 });
     const signal = new AbortController().signal;
-    expect(await cache.get("a", load, signal)).toEqual(listing(1));
+
+    const loadOk = async (): Promise<IssueListing> => listing(++loads);
+    expect(await cache.get("a", loadOk, signal)).toEqual(listing(1));
     now += 299_999;
-    expect(await cache.get("a", load, signal)).toEqual(listing(1));
+    expect(await cache.get("a", loadOk, signal)).toEqual(listing(1));
     now += 1;
-    expect(await cache.get("a", load, signal)).toEqual(listing(2));
-    expect(await cache.get("b", load, signal)).toEqual(listing(3));
-  });
+    expect(await cache.get("a", loadOk, signal)).toEqual(listing(2));
 
-  test("remembers a failure briefly so a missing gh is not spawned on every keystroke", async () => {
-    let now = 0;
-    let loads = 0;
-    const cache = new RecentIssues({ now: () => now, failureTtlMs: 30_000 });
-    const load = async (): Promise<IssueListing> => (++loads === 1 ? failure : listing(2));
-    const signal = new AbortController().signal;
-    expect(await cache.get("a", load, signal)).toEqual(failure);
+    let failLoads = 0;
+    const loadFail = async (): Promise<IssueListing> => (++failLoads === 1 ? failure : listing(9));
+    expect(await cache.get("b", loadFail, signal)).toEqual(failure);
     now += 29_999;
-    expect(await cache.get("a", load, signal)).toEqual(failure);
+    expect(await cache.get("b", loadFail, signal)).toEqual(failure);
     now += 1;
-    expect(await cache.get("a", load, signal)).toEqual(listing(2));
+    expect(await cache.get("b", loadFail, signal)).toEqual(listing(9));
   });
 
-  test("shares one load between concurrent callers", async () => {
-    const gate = deferred<IssueListing>();
-    let loads = 0;
-    const cache = new RecentIssues();
-    const load = (): Promise<IssueListing> => {
-      loads++;
-      return gate.promise;
-    };
-    const signal = new AbortController().signal;
-    const first = cache.get("a", load, signal);
-    const second = cache.get("a", load, signal);
-    gate.resolve(listing(1));
-    expect(await Promise.all([first, second])).toEqual([listing(1), listing(1)]);
-    expect(loads).toBe(1);
-  });
-
-  test("returns undefined to a cancelled caller at once while the load goes on for another", async () => {
+  test("deduplicates concurrent loads and keeps loading when only one waiter aborts", async () => {
     const gate = deferred<IssueListing>();
     const cache = new RecentIssues({ cancelGraceMs: 0 });
+    let loads = 0;
     let loadSignal: AbortSignal | undefined;
     const load = (signal: AbortSignal): Promise<IssueListing> => {
+      loads++;
       loadSignal = signal;
       return gate.promise;
     };
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    expect(await cache.get("a", load, preAborted.signal)).toBeUndefined();
+    expect(loads).toBe(0);
+
     const cancelled = new AbortController();
     const staying = new AbortController();
     const first = cache.get("a", load, cancelled.signal);
@@ -88,9 +70,10 @@ describe("RecentIssues", () => {
     expect(loadSignal?.aborted).toBe(false);
     gate.resolve(listing(1));
     expect(await second).toEqual(listing(1));
+    expect(loads).toBe(1);
   });
 
-  test("cancels the load once every caller left, and does not cache the cancelled result", async () => {
+  test("cancels the load once every waiter aborts and does not cache the cancelled result", async () => {
     const cache = new RecentIssues({ cancelGraceMs: 0 });
     const signals: AbortSignal[] = [];
     const load = (signal: AbortSignal): Promise<IssueListing> => {
@@ -107,14 +90,6 @@ describe("RecentIssues", () => {
     expect(signals[0]?.aborted).toBe(true);
     expect(await cache.get("a", async () => listing(9), new AbortController().signal)).toEqual(
       listing(9),
-    );
-  });
-
-  test("returns undefined at once for a request that is already cancelled", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    expect(await new RecentIssues().get("a", async () => listing(1), controller.signal)).toBe(
-      undefined,
     );
   });
 });

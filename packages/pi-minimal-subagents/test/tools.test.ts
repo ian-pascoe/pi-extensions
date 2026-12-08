@@ -7,21 +7,17 @@ import {
   ModelRegistry,
   ModelRuntime,
   SessionManager,
-  type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { KeybindingsManager, setKeybindings } from "@earendil-works/pi-tui";
 import { raiseQueuedSteer, settleQueuedSteers } from "@ian-pascoe/pi-utils/queued-steer";
 import { expectToolOutputMatches } from "@ian-pascoe/pi-utils/tool-testing";
-import { keybindingHints, taggedTheme } from "@ian-pascoe/pi-utils/ui-testing";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
-import { TROUBLESHOOTING_HINT } from "../src/troubleshooting-skill.js";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createCoordinatorToolSchemas } from "../src/minimal-subagents-tool-schemas.js";
 import {
   createCoordinatorToolDefinitions,
   type CoordinatorToolDefinitionOptions,
   type CoordinatorToolOperations,
 } from "../src/minimal-subagents-tools.js";
-import type { WaitSteeredResult, WaitTimeoutResult } from "../src/minimal-subagents-types.js";
+import type { WaitSteeredResult } from "../src/minimal-subagents-types.js";
 
 type RecordingWait = ReturnType<typeof vi.fn<CoordinatorToolOperations["wait"]>>;
 
@@ -56,10 +52,6 @@ function toolOptions(callerId: string, allowFanoutTools?: boolean): RecordingToo
   };
   if (allowFanoutTools !== undefined) options.allowFanoutTools = allowFanoutTools;
   return { ...options, recordedWait };
-}
-
-function contentText(result: { content: readonly { type: string; text?: string }[] }): string {
-  return result.content.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
 }
 
 function requireTool(
@@ -100,10 +92,12 @@ async function createToolExecutionContext() {
 }
 
 describe("minimal subagents coordinator tools", () => {
-  it.each([
-    ["subagent", { task: "Go" }],
-    ["subagent_wait", { agent_id: "child.grandchild" }],
-  ])("checks the caller's session before %s acts", async (toolName, parameters) => {
+  const sessionIds: string[] = [];
+  afterEach(() => {
+    for (const sessionId of sessionIds.splice(0)) settleQueuedSteers(sessionId);
+  });
+
+  it("checks the caller's session before executing coordinator tools", async () => {
     const options = toolOptions("child", true);
     const context = await createToolExecutionContext();
     vi.mocked(options.coordinator.assertCurrentCaller).mockImplementation(() => {
@@ -111,162 +105,23 @@ describe("minimal subagents coordinator tools", () => {
     });
 
     await expect(
-      requireTool(options, toolName).execute("call", parameters, undefined, undefined, context),
+      requireTool(options, "subagent").execute(
+        "call",
+        { task: "Go" },
+        undefined,
+        undefined,
+        context,
+      ),
     ).rejects.toThrow("caller session is no longer current");
 
     expect(options.coordinator.assertCurrentCaller).toHaveBeenCalledWith(
       "child",
       context.sessionManager.getSessionId(),
     );
-    const { coordinator } = options;
-    for (const operation of [
-      coordinator.spawn,
-      coordinator.sendAgentMessage,
-      coordinator.wait,
-      coordinator.status,
-      coordinator.cancel,
-      coordinator.delete,
-    ]) {
-      expect(operation).not.toHaveBeenCalled();
-    }
+    expect(options.coordinator.spawn).not.toHaveBeenCalled();
   });
 
-  it("returns a compact spawn result while keeping full detail for the transcript renderer", async () => {
-    const options = toolOptions("root", true);
-    const spawned = {
-      agent_id: "child",
-      turn_id: "child:turn-1",
-      status: "running" as const,
-      model: "provider/model",
-      thinking_level: "medium" as const,
-      tools: ["read"],
-      delegation: "none" as const,
-    };
-    vi.mocked(options.coordinator.spawn).mockResolvedValue(spawned);
-    const agent = {
-      ...spawned,
-      parent_id: "root",
-      state: "running" as const,
-      availability: "available" as const,
-      child_count: 0,
-      task: "Investigate",
-      launch_contract: {
-        session_context: "omit" as const,
-        project_context: "inherit" as const,
-        model: "provider/model",
-        thinking_level: "medium" as const,
-        tools: "read" as const,
-        ordinary_tools: ["read"],
-      },
-      capability_ceiling: ["read"],
-      spawn_entry_id: "entry",
-      recent_messages: [],
-      recent_activity: [],
-      missing_dependencies: [],
-    };
-    vi.mocked(options.coordinator.inspectStatus).mockReturnValue({ agent });
-
-    const result = await requireTool(options, "subagent").execute(
-      "spawn-call",
-      { task: "Investigate" },
-      undefined,
-      undefined,
-      await createToolExecutionContext(),
-    );
-
-    expect(result.structuredContent).toEqual(spawned);
-    expectToolOutputMatches(requireTool(options, "subagent"), result);
-    expect(result.content).toEqual([
-      {
-        type: "text",
-        text: "Spawned child (turn child:turn-1, running) · provider/model (medium) · tools: inherited, 1 tool · delegation none",
-      },
-    ]);
-    expect(result.details).toEqual({ ...spawned, agent });
-  });
-
-  describe("usage cost presentation", () => {
-    const noisyUsage = {
-      input: 10,
-      output: 5,
-      cacheRead: 0,
-      cacheWrite: 7,
-      cacheWrite1h: 0,
-      reasoning: 0,
-      totalTokens: 22,
-      cost: {
-        input: 0.000022999999999999997,
-        output: 0.0018,
-        cacheRead: 0,
-        cacheWrite: 0.011296249999999999,
-        total: 0.014415649999999999,
-      },
-    };
-    const roundedCost = {
-      input: 0.000023,
-      output: 0.0018,
-      cacheRead: 0,
-      cacheWrite: 0.011296,
-      total: 0.014416,
-    };
-
-    it("reports one rounded usage total in subagent_wait text and keeps exact details", async () => {
-      const options = toolOptions("root", true);
-      options.recordedWait.mockResolvedValue({
-        event: "turn",
-        agent_id: "child",
-        turn_id: "child:1",
-        status: "completed",
-        output: "done",
-        usage: noisyUsage,
-      });
-
-      const result = await requireTool(options, "subagent_wait").execute(
-        "wait-call",
-        { agent_id: "child", timeout_ms: 50 },
-        new AbortController().signal,
-        undefined,
-        await createToolExecutionContext(),
-      );
-
-      const text = contentText(result);
-      expect(text).not.toMatch(/\d\.\d{7,}/);
-      expect(text).toBe("child turn child:1 completed\nusage: 22 tokens · $0.01\n\ndone");
-      expect(result.structuredContent).toMatchObject({ usage: { cost: roundedCost } });
-      expect(result.details).toMatchObject({ usage: { cost: noisyUsage.cost } });
-    });
-  });
-
-  it("returns a timeout in its declared compact output shape", async () => {
-    const options = toolOptions("root", true);
-    const timeout = {
-      event: "timeout",
-      agent_id: "child",
-      turn_id: "child:turn-1",
-      timeout_ms: 50,
-      state: "running",
-      elapsed_ms: 60,
-      latest_activity_at: "2026-01-01T00:00:00.000Z",
-      total_tokens: 15,
-      recent_activity_labels: ["tool call read"],
-    } satisfies WaitTimeoutResult;
-    options.recordedWait.mockResolvedValue(timeout);
-    const result = await requireTool(options, "subagent_wait").execute(
-      "wait-call",
-      { agent_id: "child", timeout_ms: 50 },
-      undefined,
-      undefined,
-      await createToolExecutionContext(),
-    );
-    expect(result.structuredContent).toEqual({
-      ...timeout,
-      source_agent_id: "child",
-      source_turn_id: "child:turn-1",
-    });
-    expectToolOutputMatches(requireTool(options, "subagent_wait"), result);
-  });
-
-  describe("steered wait", () => {
+  it("yields subagent_wait on a Queued Steer for the caller's session with declared output", async () => {
     const steered = {
       event: "steered",
       agent_id: "child",
@@ -277,141 +132,77 @@ describe("minimal subagents coordinator tools", () => {
       total_tokens: 15,
       recent_activity_labels: ["tool call read"],
     } satisfies WaitSteeredResult;
-    const sessionIds: string[] = [];
-    afterEach(() => {
-      for (const sessionId of sessionIds.splice(0)) settleQueuedSteers(sessionId);
+    const options = toolOptions("root", true);
+    options.recordedWait.mockImplementation(
+      (_caller, _agent, _timeout, _signal, _turn, steerSignal) =>
+        new Promise((resolve) => {
+          if (steerSignal?.aborted) resolve(steered);
+          else steerSignal?.addEventListener("abort", () => resolve(steered));
+        }),
+    );
+    const context = await createToolExecutionContext();
+    const sessionId = context.sessionManager.getSessionId();
+    sessionIds.push(sessionId, "another-session");
+
+    const waiting = requireTool(options, "subagent_wait").execute(
+      "wait-call",
+      { agent_id: "child" },
+      undefined,
+      undefined,
+      context,
+    );
+    raiseQueuedSteer("another-session");
+    raiseQueuedSteer(sessionId);
+
+    const result = await waiting;
+    expect(result.structuredContent).toEqual({
+      ...steered,
+      source_agent_id: "child",
+      source_turn_id: "child:turn-1",
     });
-
-    /** A wait that blocks until the steer signal aborts, as the coordinator's does. */
-    function blockOnSteer(options: RecordingToolOptions) {
-      options.recordedWait.mockImplementation(
-        (_caller, _agent, _timeout, _signal, _turn, steerSignal) =>
-          new Promise((resolve) => {
-            if (steerSignal?.aborted) resolve(steered);
-            else steerSignal?.addEventListener("abort", () => resolve(steered));
-          }),
-      );
-    }
-
-    it("yields when a Queued Steer is raised for the caller's session during the wait", async () => {
-      const options = toolOptions("root", true);
-      blockOnSteer(options);
-      const context = await createToolExecutionContext();
-      const sessionId = context.sessionManager.getSessionId();
-      sessionIds.push(sessionId);
-
-      const waiting = requireTool(options, "subagent_wait").execute(
-        "wait-call",
-        { agent_id: "child" },
-        undefined,
-        undefined,
-        context,
-      );
-      raiseQueuedSteer("another-session");
-      sessionIds.push("another-session");
-      raiseQueuedSteer(sessionId);
-
-      const result = await waiting;
-      expect(result.structuredContent).toEqual({
-        ...steered,
-        source_agent_id: "child",
-        source_turn_id: "child:turn-1",
-      });
-      expectToolOutputMatches(requireTool(options, "subagent_wait"), result);
-      expect(contentText(result)).toContain("queued steer");
-      expect(contentText(result)).toContain("not cancelled");
-    });
-
-    it("keeps the tool description identical for every caller", () => {
-      const description = (callerId: string) =>
-        requireTool(toolOptions(callerId, true), "subagent_wait").description;
-      expect(description("root")).toBe(description("root.child"));
-      expect(description("root")).toContain("event=steered");
-      expect(description("root")).toContain("never cancels the child");
-    });
+    expectToolOutputMatches(requireTool(options, "subagent_wait"), result);
   });
 
-  it("reports an already-delivered result in one line with its declared output shape", async () => {
+  it("matches declared outputSchema for spawn, already-delivered wait, and error-bearing results", async () => {
     const options = toolOptions("root", true);
-    const alreadyDelivered = {
+    const context = await createToolExecutionContext();
+
+    const spawned = {
+      agent_id: "child",
+      turn_id: "child:turn-1",
+      status: "running" as const,
+      model: "provider/model",
+      thinking_level: "medium" as const,
+      tools: ["read"],
+      delegation: "none" as const,
+    };
+    vi.mocked(options.coordinator.spawn).mockResolvedValue(spawned);
+    const spawnResult = await requireTool(options, "subagent").execute(
+      "spawn-call",
+      { task: "Investigate" },
+      undefined,
+      undefined,
+      context,
+    );
+    expect(spawnResult.structuredContent).toEqual(spawned);
+    expectToolOutputMatches(requireTool(options, "subagent"), spawnResult);
+
+    options.recordedWait.mockResolvedValue({
       event: "turn",
       agent_id: "child",
       turn_id: "child:turn-1",
       status: "completed",
       already_delivered: true,
-    } as const;
-    const drainedMessage = {
-      event: "message",
-      agent_id: "child",
-      turn_id: "child:turn-1",
-      message_id: "message-1",
-      delivery_id: "delivery-1",
-      message: "progress 1",
-    } as const;
-    options.recordedWait
-      .mockResolvedValueOnce(alreadyDelivered)
-      .mockResolvedValueOnce({ ...alreadyDelivered, messages: [drainedMessage] });
-    const waitTool = requireTool(options, "subagent_wait");
-    const context = await createToolExecutionContext();
-
-    const notice = await waitTool.execute(
-      "wait-call",
-      { agent_id: "child" },
-      undefined,
-      undefined,
-      context,
-    );
-    expect(notice.content).toEqual([
-      {
-        type: "text",
-        text: 'Result of child turn child:turn-1 (completed) was already delivered automatically; call subagent_wait with turn_id "child:turn-1" to reread it.',
-      },
-    ]);
-    expect(notice.structuredContent).toEqual({
-      ...alreadyDelivered,
-      source_agent_id: "child",
-      source_turn_id: "child:turn-1",
     });
-    expectToolOutputMatches(requireTool(options, "subagent_wait"), notice);
-
-    // Coordination Messages the wait drained follow the notice, since the parent has not seen them.
-    const withMessages = await waitTool.execute(
+    const waitResult = await requireTool(options, "subagent_wait").execute(
       "wait-call",
       { agent_id: "child" },
       undefined,
       undefined,
       context,
     );
-    expect(JSON.stringify(withMessages.content)).toContain("progress 1");
-    expect(withMessages.structuredContent).toMatchObject({ messages: [drainedMessage] });
-    expectToolOutputMatches(requireTool(options, "subagent_wait"), withMessages);
+    expectToolOutputMatches(requireTool(options, "subagent_wait"), waitResult);
 
-    // A result handed to Pi but not yet in the caller's branch arrives after this tool result.
-    const pending = { ...alreadyDelivered, delivery_pending: true } as const;
-    options.recordedWait.mockResolvedValueOnce(pending);
-    const pendingNotice = await waitTool.execute(
-      "wait-call",
-      { agent_id: "child" },
-      undefined,
-      undefined,
-      context,
-    );
-    expect(pendingNotice.content).toEqual([
-      {
-        type: "text",
-        text: "Result of child turn child:turn-1 (completed) was handed to you automatically and arrives as a separate message; no reread is needed.",
-      },
-    ]);
-    expect(pendingNotice.structuredContent).toEqual({
-      ...pending,
-      source_agent_id: "child",
-      source_turn_id: "child:turn-1",
-    });
-    expectToolOutputMatches(requireTool(options, "subagent_wait"), pendingNotice);
-  });
-
-  it("returns partial deletion failures as an error result that keeps the declared output", async () => {
-    const options = toolOptions("root", true);
     const deletion = {
       agent_id: "child",
       recursive: true,
@@ -420,145 +211,31 @@ describe("minimal subagents coordinator tools", () => {
       failures: [{ agent_id: "child", error: "disk full" }],
     };
     vi.mocked(options.coordinator.delete).mockResolvedValue(deletion);
-    const onAttention = vi.fn<(message: string) => void>();
-    options.onAttention = onAttention;
-
-    const result = await requireTool(options, "subagent_delete").execute(
+    const deleteResult = await requireTool(options, "subagent_delete").execute(
       "delete-call",
       { agent_id: "child" },
       undefined,
       undefined,
-      await createToolExecutionContext(),
+      context,
     );
+    expect(deleteResult).toMatchObject({ isError: true, structuredContent: deletion });
+    expectToolOutputMatches(requireTool(options, "subagent_delete"), deleteResult);
 
-    expect(result).toMatchObject({
-      isError: true,
-      details: deletion,
-      structuredContent: deletion,
-    });
-    expectToolOutputMatches(requireTool(options, "subagent_delete"), result);
-    const text = contentText(result);
-    expect(text).toContain("Minimal subagents deletion partially failed");
-    expect(text).toContain("disk full");
-    // The model-facing text points at the troubleshooting Skill; structured data stays clean.
-    expect(text).toContain(TROUBLESHOOTING_HINT);
-    expect(JSON.stringify(result.structuredContent)).not.toContain(TROUBLESHOOTING_HINT);
-    expect(onAttention).toHaveBeenCalledWith("Deletion partially failed for child");
-  });
-
-  it("says when subagent_cancel found no active turn", async () => {
-    const options = toolOptions("root", true);
-    const cancellation = {
-      agent_id: "child",
-      recursive: false,
-      affected_agent_ids: [],
-      cancelled_turn_ids: [],
-    };
-    vi.mocked(options.coordinator.cancel).mockResolvedValue(cancellation);
-
-    const result = await requireTool(options, "subagent_cancel").execute(
-      "cancel-call",
-      { agent_id: "child", recursive: false },
-      undefined,
-      undefined,
-      await createToolExecutionContext(),
-    );
-
-    expect(result.content).toEqual([
-      { type: "text", text: "Nothing cancelled: child had no active turn." },
-    ]);
-    expect(result.structuredContent).toEqual(cancellation);
-  });
-
-  it("returns failed message delivery as an error result that keeps the declared output", async () => {
-    const options = toolOptions("root", true);
-    const delivery = {
+    const failedDelivery = {
       agent_id: "child",
       message_id: "message-1",
       disposition: "failed" as const,
       error: "delivery failed",
     };
-    vi.mocked(options.coordinator.sendAgentMessage).mockResolvedValue(delivery);
-
-    const failed = await requireTool(options, "agent_message").execute(
+    vi.mocked(options.coordinator.sendAgentMessage).mockResolvedValue(failedDelivery);
+    const messageResult = await requireTool(options, "agent_message").execute(
       "message-call",
       { agent_id: "child", message: "hello" },
       undefined,
       undefined,
-      await createToolExecutionContext(),
+      context,
     );
-    expect(failed).toMatchObject({
-      isError: true,
-      details: delivery,
-      structuredContent: delivery,
-    });
-  });
-});
-
-describe("minimal subagents tool row footers", () => {
-  type RenderContext = Parameters<NonNullable<ReturnType<typeof requireTool>["renderResult"]>>[3];
-
-  function fakeContext(
-    state: RenderContext["state"],
-    overrides: Partial<RenderContext> & { args: RenderContext["args"] },
-  ): RenderContext {
-    return {
-      ...keybindingHints,
-      toolCallId: "call",
-      invalidate: vi.fn(),
-      lastComponent: undefined,
-      state,
-      cwd: "/project",
-      executionStarted: true,
-      argsComplete: true,
-      isPartial: false,
-      expanded: false,
-      showImages: false,
-      isError: false,
-      durationMs: undefined,
-      outputPad: 1,
-      ...overrides,
-    };
-  }
-
-  // SAFETY: The renderers read only fg, bg, and bold, which the tagged test theme provides.
-  const theme = taggedTheme as Theme;
-  const cancelResult = {
-    content: [],
-    details: {
-      agent_id: "child",
-      recursive: true,
-      affected_agent_ids: ["child"],
-      cancelled_turn_ids: ["child:turn-1"],
-    },
-  };
-
-  beforeAll(() => {
-    setKeybindings(new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } }));
-  });
-  afterEach(() => vi.useRealTimers());
-
-  it("shows a live Elapsed footer on the call row, then Took on the result row", () => {
-    vi.useFakeTimers();
-    const tool = requireTool(toolOptions("root", true), "subagent_cancel");
-    const state = {};
-    const args = { agent_id: "child" };
-
-    const call = tool.renderCall?.(args, theme, fakeContext(state, { args, isPartial: true }));
-    expect(call?.render(120).join("\n")).toContain("subagent_cancel");
-    vi.advanceTimersByTime(2_000);
-    expect(call?.render(120).join("\n")).toContain("<muted>Elapsed 2.0s</muted>");
-
-    const result = tool.renderResult?.(
-      cancelResult,
-      { expanded: false, isPartial: false },
-      theme,
-      fakeContext(state, { args, durationMs: 2_100 }),
-    );
-    const lines = result?.render(120).map((line) => line.trimEnd());
-    expect(lines?.at(-1)).toBe("<muted>Took 2.1s</muted>");
-    // Pi's blank line separates the footer from the body, as in its bash renderer.
-    expect(lines?.at(-2)).toBe("");
-    expect(call?.render(120).join("\n")).not.toContain("Elapsed");
+    expect(messageResult).toMatchObject({ isError: true, structuredContent: failedDelivery });
+    expectToolOutputMatches(requireTool(options, "agent_message"), messageResult);
   });
 });

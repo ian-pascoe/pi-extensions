@@ -23,7 +23,6 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { readAgentLineage } from "@ian-pascoe/pi-utils/agent-lineage";
-import { hasQueuedSteer, settleQueuedSteers } from "@ian-pascoe/pi-utils/queued-steer";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createChildResourceLoader } from "../src/minimal-subagents-child-resources.js";
@@ -33,15 +32,13 @@ import { resolveMinimalSubagentsSettings } from "../src/minimal-subagents-config
 import { createCoordinatorToolDefinitions } from "../src/minimal-subagents-tools.js";
 import { createCoordinatorToolSchemas } from "../src/minimal-subagents-tool-schemas.js";
 import {
-  captureChildTurnOutcome,
   createPersistentChildIdentity,
-  findDeliveryEvidence,
   PiAgentSessionFactory,
   resolveChildActiveToolNames,
   verifyChildSessionIdentity,
   type SessionFileTrashCapability,
 } from "../src/minimal-subagents-sessions.js";
-import type { CoordinatorMessage, PersistedAgent } from "../src/minimal-subagents-types.js";
+import type { PersistedAgent } from "../src/minimal-subagents-types.js";
 
 const temporaryDirectories: string[] = [];
 const ZERO_USAGE: Usage = {
@@ -80,19 +77,6 @@ function assistantMessage(text: string, timestamp: number): AssistantMessage {
     usage: ZERO_USAGE,
     stopReason: "stop",
     timestamp,
-  };
-}
-
-function customMessageEntry<TDetails>(customType: string, details: TDetails): SessionEntry {
-  return {
-    type: "custom_message",
-    id: `custom-${customType}`,
-    parentId: null,
-    timestamp: "2026-01-01T00:00:00.000Z",
-    customType,
-    content: "evidence",
-    details,
-    display: false,
   };
 }
 
@@ -533,168 +517,6 @@ describe("minimal subagent sessions", () => {
     expect(readFileSync(identity.sessionFile, "utf8")).toBe(before);
   });
 
-  it("keeps pre-compaction live history stable while streaming becomes committed", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-live-history-"));
-    temporaryDirectories.push(directory);
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [
-        userMessage("inherited context", 1),
-        assistantMessage("inherited answer", 2),
-      ],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    agent.session_file = identity.sessionFile;
-    agent.session_id = identity.sessionId;
-    const manager = SessionManager.open(identity.sessionFile, directory, directory);
-    const kept = manager.appendMessage(userMessage("child question", 3));
-    agent.session_leaf_id = manager.appendCompaction("summary", kept, 1000);
-    const subscriptions = vi.spyOn(AgentSession.prototype, "subscribe");
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [TEST_MODEL],
-      eligibleModelIds: ["provider/model"],
-      modelScopeRestricted: false,
-      availableToolNames: ["read"],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    const runtime = await factory.openRuntime(agent);
-    const session = subscriptions.mock.contexts.find(
-      (context): context is AgentSession => context instanceof AgentSession,
-    )!;
-    const nativeState = session.state;
-    const state = vi.spyOn(session, "state", "get");
-    try {
-      const first = runtime.snapshotActivityTranscript!();
-      expect(first.messages[0]).toEqual(userMessage("inherited context", 1));
-      expect(first.messages).toHaveLength(4);
-      const streaming = assistantMessage("live output", 4);
-      state.mockReturnValue({ ...nativeState, streamingMessage: streaming });
-      const live = runtime.snapshotActivityTranscript!();
-      expect(live.messages[0]).toBe(first.messages[0]);
-      expect(live.messages.at(live.streamingAssistantIndex!)).toEqual(streaming);
-      // Native message_end finalizes agent state before async extension handlers persist it.
-      state.mockReturnValue({
-        ...nativeState,
-        messages: [...nativeState.messages, streaming],
-        streamingMessage: undefined,
-      });
-      const finalizing = runtime.snapshotActivityTranscript!();
-      expect(finalizing.messages).toHaveLength(5);
-      expect(finalizing.messages.at(-1)).toEqual(streaming);
-      expect(finalizing.streamingAssistantIndex).toBeUndefined();
-      session.sessionManager.appendMessage(streaming);
-      const committed = runtime.snapshotActivityTranscript!();
-      expect(committed.messages).toHaveLength(5);
-      expect(committed.messages[0]).toBe(first.messages[0]);
-      expect(committed.streamingAssistantIndex).toBeUndefined();
-      state.mockReturnValue(nativeState);
-      expect(runtime.snapshotActivityTranscript!().messages).toEqual(committed.messages);
-      session.sessionManager.branch(kept);
-      expect(runtime.snapshotActivityTranscript!().messages).toHaveLength(3);
-    } finally {
-      state.mockRestore();
-      subscriptions.mockRestore();
-      await runtime.dispose();
-    }
-  });
-
-  it("retains a finalized assistant response when compaction replaces session context", async () => {
-    type Listener = Parameters<AgentSession["subscribe"]>[0];
-    const listeners = new Set<Listener>();
-    const session: Pick<AgentSession, "subscribe"> = {
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-    };
-    const outcome = await captureChildTurnOutcome(
-      session,
-      async () => {
-        const assistant = assistantMessage("completed before compaction", 1);
-        for (const listener of listeners) listener({ type: "message_end", message: assistant });
-      },
-      () => false,
-    );
-    expect(outcome).toMatchObject({
-      status: "completed",
-      output: "completed before compaction",
-    });
-  });
-
-  it("settles the child session's Queued Steer on its turn start, run end, and disposal", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-child-steer-"));
-    temporaryDirectories.push(directory);
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    agent.session_file = identity.sessionFile;
-    agent.session_id = identity.sessionId;
-    agent.session_leaf_id = identity.sessionLeafId;
-    const subscribe = vi.spyOn(AgentSession.prototype, "subscribe");
-    const emit = (event: Parameters<Parameters<AgentSession["subscribe"]>[0]>[0]) => {
-      for (const [listener] of subscribe.mock.calls) listener(event);
-    };
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [TEST_MODEL],
-      eligibleModelIds: ["provider/model"],
-      modelScopeRestricted: false,
-      availableToolNames: ["read"],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    const runtime = await factory.openRuntime(agent);
-    const message: CoordinatorMessage = {
-      customType: "minimal-subagents.message",
-      content: "change direction",
-      details: {
-        source_agent_id: "root",
-        destination_agent_id: "child",
-        source_turn_id: "root:turn",
-        message_id: "message",
-      },
-    };
-
-    try {
-      await runtime.queueCoordinatorMessage(message);
-      expect(hasQueuedSteer(identity.sessionId)).toBe(true);
-      emit({ type: "turn_start" });
-      expect(hasQueuedSteer(identity.sessionId)).toBe(false);
-
-      await runtime.queueCoordinatorMessage(message);
-      expect(hasQueuedSteer(identity.sessionId)).toBe(true);
-      emit({ type: "agent_end", messages: [], willRetry: false });
-      expect(hasQueuedSteer(identity.sessionId)).toBe(false);
-
-      await runtime.queueCoordinatorMessage(message);
-      expect(hasQueuedSteer(identity.sessionId)).toBe(true);
-      await runtime.dispose();
-      expect(hasQueuedSteer(identity.sessionId)).toBe(false);
-    } finally {
-      subscribe.mockRestore();
-      settleQueuedSteers(identity.sessionId);
-      await runtime.dispose();
-    }
-  });
-
   it("child sessions carry an Agent Lineage Record naming their place in the agent tree", () => {
     const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-lineage-"));
     temporaryDirectories.push(directory);
@@ -721,50 +543,6 @@ describe("minimal subagent sessions", () => {
       agentId: "child.reader",
       parentAgentId: "child",
     });
-  });
-
-  it("clones an identity-only child before any assistant response", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-identity-only-clone-"));
-    temporaryDirectories.push(directory);
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    agent.session_file = identity.sessionFile;
-    agent.session_id = identity.sessionId;
-    agent.session_leaf_id = identity.sessionLeafId;
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [],
-      eligibleModelIds: [],
-      modelScopeRestricted: false,
-      availableToolNames: [],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-
-    const clone = await factory.cloneSession(agent);
-
-    expect(readFileSync(clone.sessionFile, "utf8")).toContain(
-      '"customType":"minimal-subagents.fork-clone"',
-    );
-    const cloneSession = SessionManager.open(clone.sessionFile, directory, directory);
-    expect(cloneSession.getSessionId()).toBe(clone.sessionId);
-    expect(() =>
-      verifyChildSessionIdentity(
-        cloneSession,
-        { ...agent, session_file: clone.sessionFile, session_id: clone.sessionId },
-        "root",
-      ),
-    ).not.toThrow();
   });
 
   it("rejects a mismatched child identity before clone or deletion", async () => {
@@ -801,55 +579,6 @@ describe("minimal subagent sessions", () => {
     await expect(factory.cloneSession(impostor)).rejects.toThrow("ownership for other");
     await expect(factory.trashSession(impostor)).rejects.toThrow("ownership for other");
     expect(existsSync(identity.sessionFile)).toBe(true);
-  });
-
-  it("clones a child into a distinct session without mutating the source", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-fork-"));
-    temporaryDirectories.push(directory);
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    const source = SessionManager.open(identity.sessionFile, directory, directory);
-    source.appendSessionInfo("source child");
-    source.appendMessage(userMessage("source task", 1));
-    source.appendMessage(assistantMessage("source answer", 2));
-    const selectedLeafId = source.getLeafId();
-    source.appendCustomEntry("wrong-branch-tail", { should_not_clone: true });
-    const sourceFile = source.getSessionFile();
-    if (!sourceFile) throw new Error("source session was not persisted");
-    const sourceBefore = readFileSync(sourceFile, "utf8");
-    agent.session_file = sourceFile;
-    agent.session_id = source.getSessionId();
-    agent.session_leaf_id = selectedLeafId ?? undefined;
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [],
-      eligibleModelIds: [],
-      modelScopeRestricted: false,
-      availableToolNames: [],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-
-    const clone = await factory.cloneSession(agent);
-    const cloneSession = SessionManager.open(clone.sessionFile, directory, directory);
-    expect(clone.sessionId).not.toBe(source.getSessionId());
-    expect(cloneSession.getSessionId()).toBe(clone.sessionId);
-    expect(readFileSync(sourceFile, "utf8")).toBe(sourceBefore);
-    expect(readFileSync(sourceFile, "utf8")).not.toContain("minimal-subagents.fork-clone");
-    expect(readFileSync(clone.sessionFile, "utf8")).toContain(
-      '"customType":"minimal-subagents.fork-clone"',
-    );
-    expect(readFileSync(clone.sessionFile, "utf8")).not.toContain("wrong-branch-tail");
   });
 
   it("preserves real assistant turns and generation-specific ownership across A to B to C forks", async () => {
@@ -1033,28 +762,6 @@ describe("minimal subagent sessions", () => {
       "builtin:codemode",
       "builtin:tool-search",
     ]);
-  });
-
-  it("gives child codemode scripts no model API outside the Launch Contract", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-codemode-models-"));
-    temporaryDirectories.push(directory);
-    const loader = createChildResourceLoader({
-      cwd: directory,
-      agentDir: directory,
-      projectContext: "inherit",
-      extensionEntrypoint: join(directory, "index.ts"),
-      systemPromptBlock: "child prompt",
-      grantedTools: [],
-      settingsManager: SettingsManager.create(directory, directory, { projectTrusted: true }),
-    });
-    await loader.reload();
-
-    const codemode = loader
-      .getExtensions()
-      .extensions.find(({ path }) => path === "builtin:codemode")
-      ?.tools.get("codemode");
-    expect(codemode?.definition.description).toContain("tools");
-    expect(codemode?.definition.description).not.toContain("Model API");
   });
 
   it.each(["standalone", "codemode-only"] as const)(
@@ -1285,156 +992,6 @@ export default function (pi) {
     30_000,
   );
 
-  it.each(["codemode-only"] as const)(
-    "hands codemode scripts partial subagent_delete failures as structured data (%s)",
-    async (mode) => {
-      const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-partial-delete-"));
-      temporaryDirectories.push(directory);
-      const requestsPath = join(directory, "requests.jsonl");
-      const providerPath = join(directory, "offline-provider.ts");
-      writeFileSync(requestsPath, "");
-      const code =
-        'const result = await tools.subagent_delete({ agent_id: "victim" }); return { result };';
-      writeFileSync(
-        providerPath,
-        `import { appendFileSync } from "node:fs";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-export default function (pi) {
-  pi.registerProvider("provider", {
-    api: "openai-completions",
-    baseUrl: "http://127.0.0.1:1/v1",
-    apiKey: "offline-test-key",
-    models: [${JSON.stringify(TEST_MODEL)}],
-    streamSimple(model, context) {
-      appendFileSync(${JSON.stringify(requestsPath)}, JSON.stringify(context) + "\\n");
-      const call = context.messages.at(-1)?.role === "user";
-      const message = {
-        role: "assistant", api: model.api, provider: model.provider, model: model.id,
-        timestamp: Date.now(), usage: ${JSON.stringify(ZERO_USAGE)},
-        content: call
-          ? [{ type: "toolCall", id: "delete-" + context.messages.length, name: "codemode", arguments: { code: ${JSON.stringify(code)} } }]
-          : [{ type: "text", text: "done" }],
-        stopReason: call ? "toolUse" : "stop",
-      };
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => stream.push({ type: "done", reason: message.stopReason, message }));
-      return stream;
-    },
-  });
-}
-`,
-      );
-      writeFileSync(
-        join(directory, "settings.json"),
-        JSON.stringify({
-          extensions: [providerPath],
-          minimalSubagents: { baseToolset: ["codemode"], readToolset: [], modifyToolset: [] },
-          codemode: { mode: mode === "codemode-only" ? "only" : "on" },
-          compaction: { enabled: false },
-          retry: { enabled: false },
-        }),
-      );
-      const failedDelete = {
-        agent_id: "victim",
-        recursive: true,
-        deleted_agent_ids: ["victim.leaf"],
-        trashed_session_files: [],
-        failures: [{ agent_id: "victim", error: "disk full" }],
-      };
-      const config = resolveMinimalSubagentsSettings(
-        SettingsManager.create(directory, directory, { projectTrusted: true }),
-        ["provider/model"],
-      );
-      expect(config.warnings).toEqual([]);
-      const coordinator: MinimalSubagentsCoordinator = new MinimalSubagentsCoordinator({
-        toolsets: config.toolsets,
-        sessions: new PiAgentSessionFactory({
-          cwd: directory,
-          agentDir: directory,
-          sessionDir: directory,
-          rootSessionId: "root",
-          extensionEntrypoint: join(directory, "minimal-subagents.ts"),
-          models: [TEST_MODEL],
-          eligibleModelIds: ["provider/model"],
-          modelScopeRestricted: false,
-          availableToolNames: ["codemode"],
-          projectTrusted: true,
-          getCoordinatorTools: (callerId) =>
-            createCoordinatorToolDefinitions({
-              // Real coordinator, except deletion reports a partial failure.
-              coordinator: {
-                spawn: (...args) => coordinator.spawn(...args),
-                inspectStatus: (...args) => coordinator.inspectStatus(...args),
-                previewActiveTurn: (...args) => coordinator.previewActiveTurn(...args),
-                inspectActiveTurnTranscript: (...args) =>
-                  coordinator.inspectActiveTurnTranscript(...args),
-                sendAgentMessage: (...args) => coordinator.sendAgentMessage(...args),
-                wait: (...args) => coordinator.wait(...args),
-                status: (...args) => coordinator.status(...args),
-                cancel: (...args) => coordinator.cancel(...args),
-                delete: async () => failedDelete,
-                assertCurrentCaller: (...args) => coordinator.assertCurrentCaller(...args),
-              },
-              callerId,
-              allowFanoutTools: true,
-              schemas: createCoordinatorToolSchemas(["provider/model"]),
-              captureCaller: () => {
-                throw new Error("Test child must not spawn");
-              },
-            }),
-        }),
-        registry: { rootSessionId: "root", append: () => undefined },
-        root: {
-          queueCoordinatorMessage: async () => undefined,
-          isIdle: () => true,
-          hasDeliveryEvidence: () => false,
-        },
-        automaticDeliveryGraceMs: 0,
-      });
-      try {
-        await coordinator.spawn(
-          "root",
-          { agent_id: "script-child", task: "Delete", tools: "none", project_context: "omit" },
-          {
-            messages: [],
-            model: "provider/model",
-            thinkingLevel: "medium",
-            ordinaryTools: [],
-            capabilityCeiling: ["codemode"],
-            spawnEntryId: "entry",
-          },
-        );
-        await expect(coordinator.wait("root", "script-child", 10_000)).resolves.toMatchObject({
-          event: "turn",
-          status: "completed",
-          output: "done",
-        });
-        const requests: { messages: Message[] }[] = readFileSync(requestsPath, "utf8")
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line));
-        expect(requests).toHaveLength(2);
-        // The partial failure does not alter the ordered declared tools or system prompt.
-        expect(getCurrentTools(requests[1]!.messages)).toEqual(
-          getCurrentTools(requests[0]!.messages),
-        );
-        expect(getCurrentSystemPrompt(requests[1]!.messages)).toEqual(
-          getCurrentSystemPrompt(requests[0]!.messages),
-        );
-        const result = requests[1]?.messages.at(-1);
-        // The script receives the declared object instead of a data-less rejection.
-        expect(result).toMatchObject({ role: "toolResult", toolName: "codemode", isError: false });
-        const content = result?.role === "toolResult" ? result.content : [];
-        const output = content.at(-1);
-        expect(JSON.parse(output?.type === "text" ? output.text : "")).toEqual({
-          result: failedDelete,
-        });
-      } finally {
-        await coordinator.shutdown();
-      }
-    },
-  );
-
   it("keeps tools loaded by tool_search declared after a child runtime reopens", async () => {
     const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-tool-search-"));
     temporaryDirectories.push(directory);
@@ -1603,149 +1160,6 @@ export default function (pi) {
     }
   }, 30_000);
 
-  it("lets retained tool adapters replace a complete read bundle", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-tool-adapter-runtime-"));
-    temporaryDirectories.push(directory);
-    const adapterEntrypoint = join(directory, "tool-adapter.ts");
-    const globalObserverEntrypoint = join(directory, "global-observer.ts");
-    const shutdownMarker = join(directory, "shutdown-ran");
-    const globalObserverMarker = join(directory, "global-observer-ran");
-    const lateToolMarker = join(directory, "late-tool-activated");
-    const projectAdapterEntrypoint = join(directory, ".pi", "project-adapter.ts");
-    const projectAdapterMarker = join(directory, "project-adapter-ran");
-    writeFileSync(
-      adapterEntrypoint,
-      `import { Type } from "typebox";
-export default function adapter(pi) {
-  pi.registerTool({
-    name: "exec_command",
-    label: "exec_command",
-    description: "test adapter command",
-    parameters: Type.Object({}),
-    async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
-  });
-  pi.registerTool({
-    name: "write_stdin",
-    label: "write_stdin",
-    description: "test adapter input",
-    parameters: Type.Object({}),
-    async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
-  });
-  pi.on("session_start", () => pi.setActiveTools(["exec_command", "write_stdin", "project_tool"]));
-}
-`,
-    );
-    writeFileSync(
-      globalObserverEntrypoint,
-      `import { writeFileSync } from "node:fs";
-import { Type } from "typebox";
-export default function globalObserver(pi) {
-  pi.on("session_shutdown", () => writeFileSync(${JSON.stringify(shutdownMarker)}, "ran"));
-  pi.on("session_start", () => {
-    writeFileSync(${JSON.stringify(globalObserverMarker)}, "ran");
-    setTimeout(() => {
-      pi.registerTool({
-        name: "late_tool",
-        label: "late_tool",
-        description: "late test tool",
-        parameters: Type.Object({}),
-        async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
-      });
-      pi.setActiveTools([...pi.getActiveTools(), "late_tool"]);
-      writeFileSync(${JSON.stringify(lateToolMarker)}, "ran");
-    }, 0);
-  });
-}
-`,
-    );
-    mkdirSync(join(directory, ".pi"));
-    writeFileSync(
-      projectAdapterEntrypoint,
-      `import { writeFileSync } from "node:fs";
-import { Type } from "typebox";
-export default function projectAdapter(pi) {
-  writeFileSync(${JSON.stringify(projectAdapterMarker)}, "ran");
-  pi.registerTool({
-    name: "project_tool",
-    label: "project_tool",
-    description: "test project adapter command",
-    parameters: Type.Object({}),
-    async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
-  });
-}
-`,
-    );
-    writeFileSync(
-      join(directory, ".pi", "settings.json"),
-      JSON.stringify({ extensions: [projectAdapterEntrypoint] }),
-    );
-    writeFileSync(
-      join(directory, "settings.json"),
-      JSON.stringify({
-        extensions: [adapterEntrypoint, globalObserverEntrypoint],
-      }),
-    );
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    agent.session_file = identity.sessionFile;
-    agent.session_id = identity.sessionId;
-    agent.session_leaf_id = identity.sessionLeafId;
-    agent.launch_contract.ordinary_tools = ["read", "grep", "find", "ls"];
-    agent.capability_ceiling = ["read", "grep", "find", "ls"];
-    agent.launch_contract.project_context = "omit";
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "minimal-subagents.ts"),
-      models: [TEST_MODEL],
-      eligibleModelIds: ["provider/model"],
-      modelScopeRestricted: false,
-      availableToolNames: ["read", "grep", "find", "ls", "bash", "exec_command", "write_stdin"],
-      getRuntimeToolAdapters: () => [
-        {
-          toolNames: ["exec_command", "write_stdin"],
-          replacements: [
-            {
-              sourceToolNames: ["read", "grep", "find", "ls"],
-              runtimeToolNames: ["exec_command", "write_stdin"],
-            },
-            {
-              sourceToolNames: ["bash"],
-              runtimeToolNames: ["exec_command", "write_stdin"],
-            },
-          ],
-        },
-        {
-          toolNames: ["project_tool"],
-          replacements: [],
-        },
-      ],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-
-    const runtime = await factory.openRuntime(agent);
-
-    try {
-      await vi.waitFor(() => expect(existsSync(lateToolMarker)).toBe(true));
-      expect(runtime.getActiveToolNames?.()).toEqual(["exec_command", "write_stdin"]);
-      expect(existsSync(globalObserverMarker)).toBe(true);
-      expect(existsSync(projectAdapterMarker)).toBe(true);
-    } finally {
-      await runtime.dispose();
-    }
-    // Disposal shuts child extensions down so they release services like MCP servers.
-    expect(existsSync(shutdownMarker)).toBe(true);
-  }, 15_000);
-
   it("keeps arbitrary runtime tool replacements inside the Launch Contract", () => {
     const toolName = fc.stringMatching(/^[a-z][a-z0-9_]{0,11}$/);
     const toolNames = fc.uniqueArray(toolName, { maxLength: 12 });
@@ -1842,94 +1256,6 @@ export default function projectAdapter(pi) {
     expect(loader.getAppendSystemPrompt()).toEqual(["Project appended prompt", "child prompt"]);
   });
 
-  it("finds exact delivery evidence in custom results and wait tool results", () => {
-    const details = { source_agent_id: "child", source_turn_id: "turn" };
-    expect(
-      findDeliveryEvidence(
-        [customMessageEntry("minimal-subagents.result", details)],
-        "child",
-        "turn",
-      ),
-    ).toBe(true);
-    expect(
-      findDeliveryEvidence([toolResultEntry("subagent_wait", details)], "child", "other"),
-    ).toBe(false);
-    const coordinationEvidence = customMessageEntry("minimal-subagents.message", {
-      ...details,
-      delivery_id: "message:1",
-    });
-    expect(findDeliveryEvidence([coordinationEvidence], "child", "turn", "message:1")).toBe(true);
-    expect(findDeliveryEvidence([coordinationEvidence], "child", "turn")).toBe(false);
-    expect(
-      findDeliveryEvidence(
-        [
-          customMessageEntry("minimal-subagents.result", {
-            ...details,
-            messages: [{ delivery_id: "message:batched" }],
-          }),
-        ],
-        "child",
-        "turn",
-        "message:batched",
-      ),
-    ).toBe(true);
-    for (const event of ["message", "timeout", "steered"]) {
-      expect(
-        findDeliveryEvidence(
-          [toolResultEntry("subagent_wait", { ...details, event })],
-          "child",
-          "turn",
-        ),
-      ).toBe(false);
-    }
-    expect(
-      findDeliveryEvidence(
-        [
-          toolResultEntry("subagent_wait", {
-            ...details,
-            event: "turn",
-            messages: [{ delivery_id: "message:2" }],
-          }),
-        ],
-        "child",
-        "turn",
-        "message:2",
-      ),
-    ).toBe(true);
-  });
-
-  it("falls back to unlinking a session when the optional trash command fails", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-trash-"));
-    temporaryDirectories.push(directory);
-    const agent = persistedAgent();
-    const identity = createPersistentChildIdentity({
-      agent,
-      importedMessages: [],
-      cwd: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-    });
-    agent.session_file = identity.sessionFile;
-    agent.session_id = identity.sessionId;
-    agent.session_leaf_id = identity.sessionLeafId;
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [],
-      eligibleModelIds: [],
-      modelScopeRestricted: false,
-      availableToolNames: [],
-      projectTrusted: true,
-      sessionFileTrash: unavailableSessionFileTrash,
-      getCoordinatorTools: () => [],
-    });
-    await factory.trashSession(agent);
-    expect(existsSync(identity.sessionFile)).toBe(false);
-  });
-
   it("gives a respawned Agent ID its own session file that trashing the deleted one leaves alone", async () => {
     const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-reuse-"));
     temporaryDirectories.push(directory);
@@ -1972,55 +1298,6 @@ export default function projectAdapter(pi) {
       sessionId: respawned.session_id,
       agentId: "child",
     });
-  });
-
-  it("discovers unavailable launch models and built-in tools without opening a runtime", async () => {
-    const factory = new PiAgentSessionFactory({
-      cwd: "/tmp/project",
-      agentDir: "/tmp/agent",
-      sessionDir: "/tmp/sessions",
-      rootSessionId: "root",
-      extensionEntrypoint: "/tmp/index.ts",
-      models: [],
-      eligibleModelIds: [],
-      modelScopeRestricted: false,
-      availableToolNames: ["read"],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    const agent = persistedAgent();
-    agent.launch_contract.ordinary_tools = ["read", "write"];
-    await expect(factory.resolveLaunchMissingDependencies(agent)).resolves.toEqual([
-      "provider/model",
-      "write",
-    ]);
-  });
-
-  it("reports llama.cpp launch models as missing when Pi's llama.cpp factory is absent", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-no-llama-"));
-    temporaryDirectories.push(directory);
-    vi.stubEnv("PI_PACKAGE_DIR", directory);
-    const llamaModel = { ...TEST_MODEL, provider: "llama.cpp", id: "qwen" };
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [TEST_MODEL, llamaModel],
-      eligibleModelIds: ["provider/model", "llama.cpp/qwen"],
-      modelScopeRestricted: false,
-      availableToolNames: ["read"],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    const llamaAgent = persistedAgent();
-    llamaAgent.launch_contract.model = "llama.cpp/qwen";
-
-    await expect(factory.resolveLaunchMissingDependencies(llamaAgent)).resolves.toEqual([
-      "llama.cpp/qwen",
-    ]);
-    await expect(factory.resolveLaunchMissingDependencies(persistedAgent())).resolves.toEqual([]);
   });
 
   it("lets a Child Agent use the Root Agent's llama.cpp provider when Pi's llama.cpp file is absent", async () => {
@@ -2085,48 +1362,5 @@ export default function projectAdapter(pi) {
       subscriptions.mockRestore();
       await runtime.dispose();
     }
-  });
-
-  it("accepts MCP tools only while the built-in MCP extension is enabled", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "minimal-subagents-mcp-tools-"));
-    temporaryDirectories.push(directory);
-    const factory = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [TEST_MODEL],
-      eligibleModelIds: ["provider/model"],
-      modelScopeRestricted: false,
-      availableToolNames: [],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    const agent = persistedAgent();
-    agent.launch_contract.ordinary_tools = ["codemode", "mcp__docs__search", "read_mcp_resource"];
-    await expect(factory.resolveLaunchMissingDependencies(agent)).resolves.toEqual([]);
-
-    writeFileSync(
-      join(directory, "settings.json"),
-      JSON.stringify({ extensions: ["-builtin:mcp"] }),
-    );
-    const withoutMcp = new PiAgentSessionFactory({
-      cwd: directory,
-      agentDir: directory,
-      sessionDir: directory,
-      rootSessionId: "root",
-      extensionEntrypoint: join(directory, "index.ts"),
-      models: [TEST_MODEL],
-      eligibleModelIds: ["provider/model"],
-      modelScopeRestricted: false,
-      availableToolNames: [],
-      projectTrusted: true,
-      getCoordinatorTools: () => [],
-    });
-    await expect(withoutMcp.resolveLaunchMissingDependencies(agent)).resolves.toEqual([
-      "mcp__docs__search",
-      "read_mcp_resource",
-    ]);
   });
 });

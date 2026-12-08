@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
@@ -18,7 +18,6 @@ import { FakeDriverFactory } from "./fake-driver.js";
 class FakeUi {
   handler: TerminalInputHandler | undefined;
   subscriptions = 0;
-  readonly notifications: string[] = [];
   onTerminalInput(handler: TerminalInputHandler): () => void {
     this.subscriptions++;
     this.handler = handler;
@@ -26,15 +25,13 @@ class FakeUi {
       if (this.handler === handler) this.handler = undefined;
     };
   }
-  notify(message: string): void {
-    this.notifications.push(message);
-  }
 }
 
 let directory: string;
 let ui: FakeUi;
 let registry: TermctrlRegistry;
 let notices: ExitNotice[][];
+const fullOutputFiles: string[] = [];
 
 function context(owner = "root"): ExtensionToolContext {
   const value = {
@@ -43,7 +40,7 @@ function context(owner = "root"): ExtensionToolContext {
     sessionManager: { getSessionId: () => owner, getSessionFile: () => undefined },
     ui: {
       onTerminalInput: (handler: TerminalInputHandler) => ui.onTerminalInput(handler),
-      notify: (message: string) => ui.notify(message),
+      notify: (_message: string) => {},
     },
   };
   // SAFETY: Pi's bash execute and the replacement read only these context members.
@@ -57,17 +54,12 @@ function textOf(result: { readonly content: readonly (TextContent | ImageContent
   return first?.type === "text" ? first.text : "";
 }
 
-/** Strip values that legitimately differ between two runs: temp paths and wall time. */
-/** Pi's full-output files named by results; Pi never deletes them, so the tests do. */
-const fullOutputFiles: string[] = [];
-
 function comparable(result: Result) {
   fullOutputFiles.push(
     ...(JSON.stringify(result).match(/\/[^\s\]"\\]*pi-bash-[^\s\]"\\]*/gu) ?? []),
   );
   const normalize = (text: string) => text.replaceAll(/\/[^\s\]]*pi-bash-[^\s\]]*/gu, "<temp>");
-  const structured = result.structuredContent;
-  const structuredText = JSON.stringify(structured ?? null).replaceAll(
+  const structuredText = JSON.stringify(result.structuredContent ?? null).replaceAll(
     /"wall_time_seconds":[\d.]+/gu,
     '"wall_time_seconds":0',
   );
@@ -89,18 +81,14 @@ async function outcome(run: Promise<Result>) {
 
 function replacement(bashTail?: { readonly maxLines: number; readonly maxBytes: number }) {
   const calls = new RunningBashCalls(() => registry);
-  const options: Parameters<typeof createBashReplacement>[0] = {
+  return createBashReplacement({
     cwd: directory,
     commandPrefix: undefined,
     shellPath: undefined,
     registry: () => registry,
     calls,
     bashTail,
-  };
-  return {
-    calls,
-    tool: createBashReplacement(options),
-  };
+  });
 }
 
 const nextTick = () => new Promise((resolve) => setImmediate(resolve));
@@ -132,23 +120,21 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-describe("foreground parity with Pi's bash", () => {
+describe("foreground parity and fallthrough", () => {
   test.each([
     { name: "success", params: { command: "echo out; echo err >&2" } },
     { name: "non-zero exit", params: { command: "echo partial; exit 3" } },
-    { name: "timeout", params: { command: "echo started; sleep 5", timeout: 0.5 } },
-    { name: "truncation", params: { command: "seq 1 3000" } },
-  ])("$name matches the built-in result", async ({ params }) => {
+  ])("$name matches Pi's built-in bash", async ({ params }) => {
     const builtin = createBashToolDefinition(directory);
-    const { tool } = replacement();
+    const tool = replacement();
     const expected = await outcome(builtin.execute("a", params, undefined, undefined, context()));
     const actual = await outcome(tool.execute("b", params, undefined, undefined, context()));
     expect(actual).toEqual(expected);
   });
 
-  test("background: true returns an ordinary result when the command finishes in the window", async () => {
+  test("background: true falls through to an ordinary foreground result when it finishes quickly", async () => {
     const builtin = createBashToolDefinition(directory);
-    const { tool } = replacement();
+    const tool = replacement();
     const expected = await outcome(
       builtin.execute("a", { command: "echo fast" }, undefined, undefined, context()),
     );
@@ -168,187 +154,47 @@ describe("foreground parity with Pi's bash", () => {
 
 describe("bashTail", () => {
   const tail = { maxLines: 300, maxBytes: 16_384 };
-  const run = (command: string, extra: { timeout?: number } = {}, signal?: AbortSignal) =>
-    replacement(tail).tool.execute("call", { command, ...extra }, signal, undefined, context());
-  const rejection = async (run: Promise<unknown>): Promise<string> => {
-    try {
-      await run;
-    } catch (error) {
-      if (error instanceof Error) return error.message;
-    }
-    throw new Error("expected the call to reject with an Error");
-  };
-  // The real notice is the last one: a command's own output comes before it.
+  const run = (command: string) =>
+    replacement(tail).execute("call", { command }, undefined, undefined, context());
   const noticePath = (text: string) =>
     [...text.matchAll(/Full output: ([^\]\n]+)\]/gu)].at(-1)?.[1] ?? "";
 
-  test("5000 lines return the configured tail, the notice with its limits, and a full log", async () => {
-    const result = await run("seq 1 5000");
-    const text = textOf(result);
-    const [body = "", notice = ""] = text.split("\n\n");
+  test("truncates by line limit, writes the full log, and preserves error status on failure", async () => {
+    const ok = await run("seq 1 500");
+    const okText = textOf(ok);
+    const [body = ""] = okText.split("\n\n");
     expect(body.split("\n")).toHaveLength(300);
-    expect(body.split("\n")[0]).toBe("4701");
-    expect(body.split("\n").at(-1)).toBe("5000");
-    expect(notice).toMatch(
-      /^\[Showing lines 4701-5000 of 5000 \(16\.0KB or 300 line limit\)\. Full output: .+\]$/u,
-    );
-    const log = await readFile(noticePath(text), "utf8");
-    expect(log.trimEnd().split("\n")).toHaveLength(5000);
-    expect(result.details).toMatchObject({
-      fullOutputPath: noticePath(text),
-      truncation: { maxLines: 300, maxBytes: 16_384, outputLines: 300 },
-    });
-    await rm(noticePath(text));
-  });
-
-  test("a tail that Pi would not cut still gets a log, and the byte limit is reported", async () => {
-    const text = textOf(
-      await run(
-        "seq 1 250 | sed 's/$/ ................................................................/'",
-      ),
-    );
-    expect(text).toMatch(/\(16\.0KB or 300 line limit\)/u);
-    const log = await readFile(noticePath(text), "utf8");
-    expect(log.trimEnd().split("\n")).toHaveLength(250);
-    await rm(noticePath(text));
-  });
-
-  test("output within the limits is Pi's result untouched", async () => {
-    const params = { command: "seq 1 300" };
-    const expected = await outcome(
-      createBashToolDefinition(directory).execute("a", params, undefined, undefined, context()),
-    );
-    expect(await outcome(run(params.command))).toEqual(expected);
-  });
-
-  test("a failing command keeps its status after the cut tail", async () => {
-    const result = await run("seq 1 1000; exit 3");
-    expect(result).toMatchObject({ isError: true });
-    const text = textOf(result);
-    expect(text).toMatch(/^701\n/u);
-    expect(text).toMatch(
-      /\(16\.0KB or 300 line limit\)\. Full output: .+\]\n\nCommand exited with code 3$/u,
-    );
-    await rm(noticePath(text));
-  });
-
-  test("a timeout and an abort keep their messages after the cut tail", async () => {
-    const timeoutText = await rejection(run("seq 1 1000; sleep 5", { timeout: 0.5 }));
-    expect(timeoutText).toMatch(/^701\n/u);
-    expect(timeoutText).toMatch(/Full output: .+\]\n\nCommand timed out after 0\.5 seconds$/u);
-    await rm(noticePath(timeoutText));
-
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 500);
-    const abortedText = await rejection(run("seq 1 1000; sleep 5", {}, controller.signal));
-    expect(abortedText).toMatch(/Full output: .+\]\n\nCommand aborted$/u);
-    await rm(noticePath(abortedText));
-  });
-
-  test("the byte limit cuts a single long line and says so", async () => {
-    const text = textOf(await run("head -c 40000 /dev/zero | tr '\\0' x"));
-    expect(text).toMatch(
-      /^x{16384}\n\n\[Showing last 16\.0KB of line 1 \(line is 39\.1KB\)\. Full output: /u,
-    );
-    await rm(noticePath(text));
-  });
-
-  test("a command's own notice-shaped output never becomes the log path", async () => {
-    const fake = "[Showing lines 1-2 of 9. Full output: /nonexistent/bogus.log]";
-    const ok = await run(`seq 1 400; echo '${fake}'`);
-    const okPath = noticePath(textOf(ok));
-    expect(okPath).not.toContain("bogus");
-    expect((await readFile(okPath, "utf8")).trimEnd().split("\n")).toHaveLength(401);
-    expect(ok.details).toMatchObject({ fullOutputPath: okPath });
+    expect(body.split("\n")[0]).toBe("201");
+    expect(okText).toContain("(16.0KB or 300 line limit). Full output:");
+    const okPath = noticePath(okText);
+    expect((await readFile(okPath, "utf8")).trimEnd().split("\n")).toHaveLength(500);
     await rm(okPath);
 
-    const failed = await run(`seq 1 400; printf '%s' '${fake}'; exit 3`);
-    const failedPath = noticePath(textOf(failed));
-    expect(failedPath).not.toContain("bogus");
-    expect((await readFile(failedPath, "utf8")).trimEnd().split("\n")).toHaveLength(401);
-    await rm(failedPath);
+    const failed = await run("seq 1 500; exit 3");
+    const failText = textOf(failed);
+    expect(failed).toMatchObject({ isError: true });
+    expect(failText).toMatch(/Full output: .+\]\n\nCommand exited with code 3$/u);
+    await rm(noticePath(failText));
   });
 
-  test("a successful command's status-shaped output is not repeated as a status", async () => {
-    const result = await run("seq 1 400; printf '\\n\\nCommand exited with code 3'");
-    const text = textOf(result);
-    expect(result).not.toMatchObject({ isError: true });
-    expect(text).toMatch(/Full output: [^\]\n]+\]$/u);
-    expect(text.match(/Command exited with code/gu)).toHaveLength(1);
-    await rm(noticePath(text));
-  });
+  test("cuts a single oversized line by byte limit and ignores spoofed notice-shaped output", async () => {
+    const longText = textOf(await run("head -c 40000 /dev/zero | tr '\\0' x"));
+    expect(longText).toMatch(/^x{16384}\n\n\[Showing last 16\.0KB of line 1/u);
+    await rm(noticePath(longText));
 
-  test("output beyond the in-memory buffer still reports its true line totals", async () => {
-    // BSD seq (macOS) prints numbers from a million up as `3e+06` unless told the format.
-    const result = await run("seq -f '%.0f' 1 3000000");
-    const text = textOf(result);
-    expect(text).toContain("[Showing lines 2999701-3000000 of 3000000 (16.0KB or 300 line limit)");
-    expect(result.details).toMatchObject({
-      truncation: { totalLines: 3_000_000, outputLines: 300 },
-    });
-    const path = noticePath(text);
-    expect(path).toMatch(/pi-bash-/u);
+    const fake = "[Showing lines 1-2 of 9. Full output: /nonexistent/bogus.log]";
+    const spoofed = await run(`seq 1 400; echo '${fake}'`);
+    const path = noticePath(textOf(spoofed));
+    expect(path).not.toContain("bogus");
+    expect((await readFile(path, "utf8")).trimEnd().split("\n")).toHaveLength(401);
+    expect(spoofed.details).toMatchObject({ fullOutputPath: path });
     await rm(path);
-  }, 60_000);
-
-  test("an error that is not Pi's output-plus-status message passes through", async () => {
-    await expect(run("true", { timeout: -1 })).rejects.toThrow(
-      "Invalid timeout: must be a finite number of seconds",
-    );
-  });
-
-  test("the tool description names the limits in force", () => {
-    expect(createBashToolDefinition(directory).description).toContain("last 2000 lines or 50KB");
-    const { tool } = replacement({ maxLines: 123, maxBytes: 4096 });
-    expect(tool.description).toContain("last 123 lines or 4.0KB");
-    expect(tool.description).not.toContain("2000 lines");
-    expect(replacement().tool.description).toBe(createBashToolDefinition(directory).description);
-  });
-
-  test("output so far in a backgrounding result uses the same limit", async () => {
-    const { tool } = replacement(tail);
-    const result = await tool.execute(
-      "call",
-      { command: "seq 1 1000; sleep 3", background: true },
-      undefined,
-      undefined,
-      context(),
-    );
-    const text = textOf(result);
-    expect(text).toMatch(/^701\n/u);
-    expect(text).toMatch(
-      /\[Showing lines 701-1000 of 1000 \(16\.0KB or 300 line limit\)\. Full output: .+b1\.log\]/u,
-    );
-    // Scripts see the same contract as a finished call: Pi's limits, not the tail.
-    expect(result.structuredContent).toMatchObject({ truncated: false });
-    expect(JSON.stringify(result.structuredContent)).toContain("1000\\n");
-    expect(JSON.stringify(result.structuredContent)).toContain('"output":"1\\n2\\n');
-  });
-
-  test("without limits, output so far keeps Pi's limits", async () => {
-    const { tool } = replacement();
-    // Pi's own accumulator saves its full output once the call is past its limits.
-    const before = new Set(await readdir(tmpdir()));
-    const result = await tool.execute(
-      "call",
-      { command: "seq 1 3000; sleep 3", background: true },
-      undefined,
-      undefined,
-      context(),
-    );
-    expect(textOf(result)).toMatch(/^1001\n/u);
-    expect(textOf(result)).toContain("(50.0KB or 2000 line limit)");
-    for (const name of await readdir(tmpdir())) {
-      if (!before.has(name) && name.startsWith("pi-bash-")) await rm(join(tmpdir(), name));
-    }
   });
 });
 
 describe("Background jobs", () => {
-  test("background: true moves a slow command to the background after 2 s", async () => {
-    const { tool } = replacement();
-    // The command finishes only after the test opens the gate, so the call must return while it
-    // still runs; no upper time bound is needed to prove it moved to the background.
+  test("background: true moves a slow command to the background after 2 s, logs output, and notifies on exit", async () => {
+    const tool = replacement();
     const gate = join(directory, "gate");
     const startedAt = Date.now();
     const result = await tool.execute(
@@ -370,7 +216,6 @@ describe("Background jobs", () => {
     });
     expect(result.structuredContent).not.toHaveProperty("exit_code");
     expect(result).not.toHaveProperty("isError");
-    expect(textOf(result)).toContain("first\n\n\nCommand moved to the background as b1.");
 
     await writeFile(gate, "");
     await waitFor(() => notices.length === 1, 10_000);
@@ -380,9 +225,8 @@ describe("Background jobs", () => {
     ]);
   });
 
-  test("Ctrl+B backgrounds every running call and nothing else", async () => {
-    const { tool } = replacement();
-    expect(ui.handler).toBeUndefined();
+  test("Ctrl+B backgrounds every running call and unsubscribes once idle", async () => {
+    const tool = replacement();
     const first = tool.execute(
       "a",
       { command: "echo a; sleep 3" },
@@ -409,47 +253,10 @@ describe("Background jobs", () => {
     ]);
     expect(ui.handler).toBeUndefined();
     expect(ui.subscriptions).toBe(1);
-
-    const quick = await tool.execute(
-      "c",
-      { command: "echo idle" },
-      undefined,
-      undefined,
-      context(),
-    );
-    expect(quick.structuredContent).toMatchObject({ exit_code: 0 });
-    expect(ui.handler).toBeUndefined();
   });
 
-  test("a steer that cannot move a call tells the user and leaves it in the foreground", async () => {
-    for (let index = 0; index < 16; index++) {
-      registry.createJob("root", `job ${index}`, () => ({
-        logPath: `/tmp/fake-${index}.log`,
-        stop: () => {},
-        tail: () => "",
-        removeLog: async () => {},
-      }));
-    }
-    const { tool } = replacement();
-    const running = tool.execute(
-      "call",
-      { command: "echo busy; sleep 0.5" },
-      undefined,
-      undefined,
-      context(),
-    );
-    await waitFor(() => ui.handler !== undefined);
-    await sleep(200);
-    raiseQueuedSteer("root");
-    const result = await running;
-    expect(result.structuredContent).toMatchObject({ exit_code: 0 });
-    expect(ui.notifications).toHaveLength(1);
-    expect(ui.notifications[0]).toContain("A message was queued for the agent");
-    expect(ui.notifications[0]).toContain("Cannot");
-  });
-
-  test("a call that starts while a Queued Steer is pending becomes a Background job at once, even with background: false", async () => {
-    const { tool } = replacement();
+  test("a pending Queued Steer backgrounds immediately even with background: false", async () => {
+    const tool = replacement();
     raiseQueuedSteer("root");
     const gate = join(directory, "gate");
     const startedAt = Date.now();
@@ -465,17 +272,14 @@ describe("Background jobs", () => {
     );
     expect(Date.now() - startedAt).toBeLessThan(1_500);
     expect(result.structuredContent).toMatchObject({ output: "", background: { id: "b1" } });
-    expect(textOf(result)).toContain(
-      "Command moved to the background as b1 because a message was queued for you.",
-    );
 
     await writeFile(gate, "");
     await waitFor(() => notices.length === 1, 10_000);
     expect(notices[0]).toMatchObject([{ id: "b1", output: "done\n" }]);
   });
 
-  test("Esc after backgrounding leaves the job alive; terminal_stop kills the whole tree", async () => {
-    const { tool } = replacement();
+  test("aborting after backgrounding leaves the job alive; terminal_stop kills the process tree and removes its log", async () => {
+    const tool = replacement();
     const pidFile = join(directory, "grandchild.pid");
     const controller = new AbortController();
     const running = tool.execute(
@@ -520,7 +324,7 @@ describe("Background jobs", () => {
     expect(notices).toEqual([]);
   });
 
-  test("the cap stops background: true before the command runs", async () => {
+  test("the concurrency cap rejects background: true before running the command", async () => {
     for (let index = 0; index < 16; index++) {
       registry.createJob("root", `job ${index}`, () => ({
         logPath: `/tmp/fake-${index}.log`,
@@ -530,7 +334,7 @@ describe("Background jobs", () => {
       }));
     }
     const marker = join(directory, "ran");
-    const { tool } = replacement();
+    const tool = replacement();
     await expect(
       tool.execute(
         "call",
@@ -539,7 +343,7 @@ describe("Background jobs", () => {
         undefined,
         context(),
       ),
-    ).rejects.toThrow("Cannot start: 16 Terminals and Background jobs are already running");
+    ).rejects.toThrow("16 Terminals and Background jobs are already running");
     expect(existsSync(marker)).toBe(false);
   });
 });

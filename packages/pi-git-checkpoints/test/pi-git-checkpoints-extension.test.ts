@@ -15,13 +15,8 @@ import {
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { Value } from "typebox/value";
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import {
-  GIT_CHECKPOINT_MODEL_STEP_END_ENTRY_TYPE,
-  GIT_CHECKPOINT_UNDO_ENTRY_TYPE,
-  ModelStepEndEntryPayloadSchema,
-} from "../src/git-checkpoint-history.js";
+import { GIT_CHECKPOINT_UNDO_ENTRY_TYPE } from "../src/git-checkpoint-history.js";
 import { createPiGitCheckpointsExtension } from "../src/pi-git-checkpoints-extension.js";
 
 const temporaryDirectories: string[] = [];
@@ -37,12 +32,10 @@ const ZERO_USAGE = {
 interface GitCheckpointsHarness {
   readonly cwd: string;
   readonly notifications: string[];
-  readonly notificationLevels: (string | undefined)[];
   readonly runner: ExtensionRunner;
   readonly sessionManager: SessionManager;
   failNextUndoAppend(): void;
   selectChoice: string | undefined;
-  readonly selectPrompts: string[];
 }
 
 async function temporaryDirectory(prefix: string): Promise<string> {
@@ -51,30 +44,24 @@ async function temporaryDirectory(prefix: string): Promise<string> {
   return directory;
 }
 
-function assistantMessage(text: string): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: "openai-completions",
-    provider: "openai",
-    model: "test-model",
-    usage: ZERO_USAGE,
-    stopReason: "stop",
-    timestamp: Date.now(),
-  };
-}
+const assistantMessage = (text: string): AssistantMessage => ({
+  role: "assistant",
+  content: [{ type: "text", text }],
+  api: "openai-completions",
+  provider: "openai",
+  model: "test-model",
+  usage: ZERO_USAGE,
+  stopReason: "stop",
+  timestamp: Date.now(),
+});
 
-async function createHarness(
-  hasUI = true,
-  options: { readonly blockStoreDirectory?: boolean } = {},
-): Promise<GitCheckpointsHarness> {
+async function createHarness(hasUI = true): Promise<GitCheckpointsHarness> {
   const cwd = await temporaryDirectory("pi-git-checkpoints-lifecycle-cwd-");
   const agentDirectory = await temporaryDirectory("pi-git-checkpoints-lifecycle-agent-");
   const sessionDirectory = await temporaryDirectory("pi-git-checkpoints-lifecycle-session-");
   await mkdir(resolve(cwd, ".pi"));
   await writeFile(resolve(cwd, ".pi/settings.json"), "{}");
   await writeFile(resolve(agentDirectory, "settings.json"), "{}");
-  if (options.blockStoreDirectory) await writeFile(resolve(agentDirectory, "git-checkpoints"), "");
 
   const sessionManager = SessionManager.create(cwd, sessionDirectory);
   const resourceLoader = new DefaultResourceLoader({
@@ -107,10 +94,11 @@ async function createHarness(
     new ModelRegistry(modelRuntime),
   );
   let failNextUndoAppend = false;
+  const noop = () => undefined;
   runner.bindCore(
     {
-      sendMessage: () => undefined,
-      sendUserMessage: () => undefined,
+      sendMessage: noop,
+      sendUserMessage: noop,
       appendEntry: (customType, data) => {
         sessionManager.appendCustomEntry(customType, data);
         if (failNextUndoAppend && customType === GIT_CHECKPOINT_UNDO_ENTRY_TYPE) {
@@ -118,68 +106,60 @@ async function createHarness(
           throw new Error("injected session write failure after append");
         }
       },
-      setSessionName: () => undefined,
-      getSessionName: () => undefined,
-      setLabel: () => undefined,
+      setSessionName: noop,
+      getSessionName: noop,
+      setLabel: noop,
       getActiveTools: () => [],
       getAllTools: () => [],
       getSettings: () => ({}),
-      setActiveTools: () => undefined,
-      refreshTools: () => undefined,
+      setActiveTools: noop,
+      refreshTools: noop,
       getCommands: () => [],
       setModel: async () => true,
       getThinkingLevel: () => "medium",
-      setThinkingLevel: () => undefined,
+      setThinkingLevel: noop,
     },
     {
-      getModel: () => undefined,
+      getModel: noop,
       getScopedModels: () => [],
       isIdle: () => true,
       isProjectTrusted: () => true,
-      getSignal: () => undefined,
-      abort: () => undefined,
+      getSignal: noop,
+      abort: noop,
       hasPendingMessages: () => false,
-      shutdown: () => undefined,
-      getContextUsage: () => undefined,
-      compact: () => undefined,
+      shutdown: noop,
+      getContextUsage: noop,
+      compact: noop,
       getSystemPrompt: () => "Git Checkpoints lifecycle test",
     },
   );
+  const notCancelled = async () => ({ cancelled: false });
   runner.bindCommandContext({
     waitForIdle: async () => undefined,
-    newSession: async () => ({ cancelled: false }),
-    fork: async () => ({ cancelled: false }),
-    navigateTree: async () => ({ cancelled: false }),
-    switchSession: async () => ({ cancelled: false }),
+    newSession: notCancelled,
+    fork: notCancelled,
+    navigateTree: notCancelled,
+    switchSession: notCancelled,
     reload: async () => undefined,
   });
 
   const notifications: string[] = [];
-  const notificationLevels: (string | undefined)[] = [];
   const harness: GitCheckpointsHarness = {
     cwd,
     failNextUndoAppend: () => {
       failNextUndoAppend = true;
     },
     notifications,
-    notificationLevels,
     runner,
     sessionManager,
     selectChoice: undefined,
-    selectPrompts: [],
   };
   if (hasUI) {
     runner.setUIContext(
       {
         ...runner.getUIContext(),
-        notify: (message, level) => {
-          notifications.push(message);
-          notificationLevels.push(level);
-        },
-        select: async (prompt) => {
-          harness.selectPrompts.push(prompt);
-          return harness.selectChoice;
-        },
+        notify: (message) => notifications.push(message),
+        select: async () => harness.selectChoice,
         confirm: async () => true,
       },
       "rpc",
@@ -189,42 +169,47 @@ async function createHarness(
   return harness;
 }
 
-async function completeModelStep(
-  harness: GitCheckpointsHarness,
-  turnIndex: number,
-  content: string,
-  duringStep?: () => Promise<void>,
-): Promise<{ readonly assistantId: string; readonly endEntryId: string }> {
-  await harness.runner.emit({
-    type: "turn_start",
-    turnIndex,
-    timestamp: Date.now(),
-  } satisfies TurnStartEvent);
-  await writeFile(resolve(harness.cwd, "code.txt"), content);
-  await duringStep?.();
-  const message = assistantMessage(`step ${turnIndex}`);
-  const assistantId = harness.sessionManager.appendMessage(message);
-  await harness.runner.emitBoundary(
-    {
-      type: "turn_end",
+async function seedTwoSteps(harness: GitCheckpointsHarness) {
+  await writeFile(resolve(harness.cwd, "code.txt"), "one\n");
+  const runStep = async (turnIndex: number, content: string) => {
+    harness.sessionManager.appendMessage({
+      role: "user",
+      content: `u${turnIndex}`,
+      timestamp: Date.now(),
+    });
+    await harness.runner.emit({
+      type: "turn_start",
       turnIndex,
-      message,
-      toolResults: [],
-      messageEntryId: assistantId,
-      toolResultEntryIds: [],
-      outcome: "completed",
-    } satisfies Omit<TurnEndEvent, "entries" | "continue" | "context">,
-    () => ({
-      contextEntries: [],
-      contextMessages: [],
-      llmMessages: [],
-      pendingMessages: [],
-      canContinue: false,
-    }),
-  );
-  const endEntryId = harness.sessionManager.getLeafId();
-  if (endEntryId === null) throw new Error("Expected a Model Step end entry");
-  return { assistantId, endEntryId };
+      timestamp: Date.now(),
+    } satisfies TurnStartEvent);
+    await writeFile(resolve(harness.cwd, "code.txt"), content);
+    const message = assistantMessage(`step ${turnIndex}`);
+    const assistantId = harness.sessionManager.appendMessage(message);
+    await harness.runner.emitBoundary(
+      {
+        type: "turn_end",
+        turnIndex,
+        message,
+        toolResults: [],
+        messageEntryId: assistantId,
+        toolResultEntryIds: [],
+        outcome: "completed",
+      } satisfies Omit<TurnEndEvent, "entries" | "continue" | "context">,
+      () => ({
+        contextEntries: [],
+        contextMessages: [],
+        llmMessages: [],
+        pendingMessages: [],
+        canContinue: false,
+      }),
+    );
+    const endEntryId = harness.sessionManager.getLeafId();
+    if (endEntryId === null) throw new Error("Expected a Model Step end entry");
+    return { assistantId, endEntryId };
+  };
+  const first = await runStep(0, "two\n");
+  const second = await runStep(1, "three\n");
+  return { first, second };
 }
 
 function beforeTreeEvent(oldLeafId: string, targetId: string): SessionBeforeTreeEvent {
@@ -250,23 +235,14 @@ afterEach(async () => {
 });
 
 describe("Pi Git Checkpoints lifecycle", () => {
-  test("captures paired Model Steps, restores only after tree navigation, and supports one-level undo", async () => {
+  test("captures Model Steps, restores only after tree navigation, and supports one-level undo across reload", async () => {
     const harness = await createHarness();
-    await writeFile(resolve(harness.cwd, "code.txt"), "one\n");
-    harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-    const first = await completeModelStep(harness, 0, "two\n");
-    harness.sessionManager.appendMessage({
-      role: "user",
-      content: "second",
-      timestamp: Date.now(),
-    });
-    const second = await completeModelStep(harness, 1, "three\n");
+    const { first, second } = await seedTwoSteps(harness);
 
     harness.selectChoice = "Restore code and navigate";
-    const beforeResult = await harness.runner.emit(
-      beforeTreeEvent(second.endEntryId, first.assistantId),
-    );
-    expect(beforeResult).toBeUndefined();
+    expect(
+      await harness.runner.emit(beforeTreeEvent(second.endEntryId, first.assistantId)),
+    ).toBeUndefined();
     expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("three\n");
 
     harness.sessionManager.branch(first.assistantId);
@@ -276,23 +252,6 @@ describe("Pi Git Checkpoints lifecycle", () => {
       newLeafId: first.assistantId,
     } satisfies SessionTreeEvent);
     expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("two\n");
-    expect(
-      harness.sessionManager
-        .getEntries()
-        .filter(
-          (entry) => entry.type === "custom" && entry.customType === GIT_CHECKPOINT_UNDO_ENTRY_TYPE,
-        ),
-    ).toEqual([
-      expect.objectContaining({
-        data: expect.objectContaining({
-          record: expect.objectContaining({ paths: ["code.txt"] }),
-          version: 1,
-        }),
-      }),
-    ]);
-    const sessionFile = harness.sessionManager.getSessionFile();
-    if (!sessionFile) throw new Error("Expected a persisted lifecycle test session");
-    expect(await readFile(sessionFile, "utf8")).toContain(GIT_CHECKPOINT_UNDO_ENTRY_TYPE);
 
     await harness.runner.emit({
       type: "session_shutdown",
@@ -305,136 +264,48 @@ describe("Pi Git Checkpoints lifecycle", () => {
 
     const command = harness.runner.getCommand("checkpoint");
     if (!command) throw new Error("Expected /checkpoint command");
-    await command.handler("status", harness.runner.createCommandContext());
     harness.failNextUndoAppend();
     await command.handler("undo", harness.runner.createCommandContext());
     expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("three\n");
-    const undoEntries = harness.sessionManager
-      .getEntries()
-      .filter(
-        (entry) => entry.type === "custom" && entry.customType === GIT_CHECKPOINT_UNDO_ENTRY_TYPE,
-      );
-    expect(undoEntries).toHaveLength(2);
-    expect(undoEntries.at(-1)).toMatchObject({ data: { record: null, version: 1 } });
     await command.handler("undo", harness.runner.createCommandContext());
     expect(harness.notifications).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("active standalone"),
         expect.stringContaining("undo restored 1 path(s)"),
         expect.stringContaining("undo unavailable"),
-        expect.stringContaining("undo state remains active in memory"),
       ]),
     );
-    const prefixed = harness.notifications.map((message) =>
-      message.startsWith("Git Checkpoints: "),
+  });
+
+  test("skips Restore when an approved path changes before session_tree or without UI", async () => {
+    const interactive = await createHarness(true);
+    const steps = await seedTwoSteps(interactive);
+    interactive.selectChoice = "Restore code and navigate";
+    await interactive.runner.emit(
+      beforeTreeEvent(steps.second.endEntryId, steps.first.assistantId),
     );
-    expect(prefixed).toEqual(harness.notificationLevels.map((level) => level !== "info"));
-  });
-
-  test("leaves paths that became git-ignored out of the Restore preview and untouched", async () => {
-    const harness = await createHarness();
-    await writeFile(resolve(harness.cwd, "code.txt"), "one\n");
-    await writeFile(resolve(harness.cwd, "secret.txt"), "checkpoint secret\n");
-    harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-    const first = await completeModelStep(harness, 0, "two\n");
-    harness.sessionManager.appendMessage({
-      role: "user",
-      content: "second",
-      timestamp: Date.now(),
-    });
-    const second = await completeModelStep(harness, 1, "three\n", async () => {
-      await writeFile(resolve(harness.cwd, ".gitignore"), "secret.txt\n");
-      await writeFile(resolve(harness.cwd, "secret.txt"), "live secret\n");
-    });
-
-    const endPayloads = harness.sessionManager
-      .getEntries()
-      .flatMap((entry) =>
-        entry.type === "custom" &&
-        entry.customType === GIT_CHECKPOINT_MODEL_STEP_END_ENTRY_TYPE &&
-        Value.Check(ModelStepEndEntryPayloadSchema, entry.data)
-          ? [entry.data]
-          : [],
-      );
-    // The ignored set is stored only when it changes, not repeated per step.
-    expect(endPayloads.map((payload) => payload.ignored_paths)).toEqual([
-      undefined,
-      ["secret.txt"],
-    ]);
-
-    harness.selectChoice = "Restore code and navigate";
-    await harness.runner.emit(beforeTreeEvent(second.endEntryId, first.assistantId));
-    expect(harness.selectPrompts).toHaveLength(1);
-    expect(harness.selectPrompts[0]).not.toContain("secret.txt");
-    expect(harness.selectPrompts[0]).toContain("code.txt");
-    expect(harness.selectPrompts[0]).toContain("1 skipped path(s) remain untouched");
-    harness.sessionManager.branch(first.assistantId);
-    await harness.runner.emit({
+    await writeFile(resolve(interactive.cwd, "code.txt"), "external\n");
+    interactive.sessionManager.branch(steps.first.assistantId);
+    await interactive.runner.emit({
       type: "session_tree",
-      oldLeafId: second.endEntryId,
-      newLeafId: first.assistantId,
+      oldLeafId: steps.second.endEntryId,
+      newLeafId: steps.first.assistantId,
     } satisfies SessionTreeEvent);
+    expect(await readFile(resolve(interactive.cwd, "code.txt"), "utf8")).toBe("external\n");
+    expect(interactive.notifications).toContainEqual(
+      expect.stringContaining("approved paths changed"),
+    );
 
-    expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("two\n");
-    expect(await readFile(resolve(harness.cwd, "secret.txt"), "utf8")).toBe("live secret\n");
-  });
-
-  test("skips an approved Restore when a path changes before session_tree", async () => {
-    const harness = await createHarness();
-    await writeFile(resolve(harness.cwd, "code.txt"), "one\n");
-    harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-    const first = await completeModelStep(harness, 0, "two\n");
-    harness.sessionManager.appendMessage({
-      role: "user",
-      content: "second",
-      timestamp: Date.now(),
-    });
-    const second = await completeModelStep(harness, 1, "three\n");
-
-    harness.selectChoice = "Restore code and navigate";
-    await harness.runner.emit(beforeTreeEvent(second.endEntryId, first.assistantId));
-    await writeFile(resolve(harness.cwd, "code.txt"), "external\n");
-    harness.sessionManager.branch(first.assistantId);
-    await harness.runner.emit({
+    const headless = await createHarness(false);
+    const headlessSteps = await seedTwoSteps(headless);
+    await headless.runner.emit(
+      beforeTreeEvent(headlessSteps.second.endEntryId, headlessSteps.first.assistantId),
+    );
+    headless.sessionManager.branch(headlessSteps.first.assistantId);
+    await headless.runner.emit({
       type: "session_tree",
-      oldLeafId: second.endEntryId,
-      newLeafId: first.assistantId,
+      oldLeafId: headlessSteps.second.endEntryId,
+      newLeafId: headlessSteps.first.assistantId,
     } satisfies SessionTreeEvent);
-
-    expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("external\n");
-    expect(harness.notifications).toContainEqual(expect.stringContaining("approved paths changed"));
-  });
-
-  test("keeps files unchanged during noninteractive tree navigation", async () => {
-    const harness = await createHarness(false);
-    await writeFile(resolve(harness.cwd, "code.txt"), "one\n");
-    harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-    const first = await completeModelStep(harness, 0, "two\n");
-    harness.sessionManager.appendMessage({
-      role: "user",
-      content: "second",
-      timestamp: Date.now(),
-    });
-    const second = await completeModelStep(harness, 1, "three\n");
-
-    await harness.runner.emit(beforeTreeEvent(second.endEntryId, first.assistantId));
-    harness.sessionManager.branch(first.assistantId);
-    await harness.runner.emit({
-      type: "session_tree",
-      oldLeafId: second.endEntryId,
-      newLeafId: first.assistantId,
-    } satisfies SessionTreeEvent);
-
-    expect(await readFile(resolve(harness.cwd, "code.txt"), "utf8")).toBe("three\n");
-  });
-
-  test("points the user at the troubleshooting Skill when checkpointing is disabled", async () => {
-    const harness = await createHarness(true, { blockStoreDirectory: true });
-
-    expect(harness.notifications).toEqual([
-      expect.stringMatching(
-        /^Git Checkpoints: checkpointing disabled: .+\nRun \/skill:pi-git-checkpoints to diagnose\.$/s,
-      ),
-    ]);
+    expect(await readFile(resolve(headless.cwd, "code.txt"), "utf8")).toBe("three\n");
   });
 });

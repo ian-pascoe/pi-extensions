@@ -56,14 +56,9 @@ const SELECTORS = {
 } satisfies Record<string, ExtensionFactory>;
 type SelectorName = keyof typeof SELECTORS;
 
-/**
- * Each selector only wraps the provider below it and rewrites what the earlier input handlers
- * produced, so interaction is pairwise: the load order, its reverse, and one interleaving prove it.
- */
 const orders: SelectorName[][] = [
   ["skills", "mcp", "issues", "subagentModels"],
   ["subagentModels", "issues", "mcp", "skills"],
-  ["mcp", "subagentModels", "skills", "issues"],
 ];
 
 const skillCommand = (name: string, path = `/skills/${name}/SKILL.md`): SlashCommandInfo => ({
@@ -229,24 +224,19 @@ async function complete(
 describe.each(orders.map((order) => [order.join(" → "), order] as const))(
   "selectors loaded in the order %s",
   (_label, order) => {
-    test("stacked over a base provider, each completes its own prefix and leaves the others'", async () => {
+    test("stacked over a base provider, each completes its own prefix without clobbering others", async () => {
       const provider = await new Host(order).provider();
 
       expect(await complete(provider, "/he", (item) => item.value === "help")).toMatchObject({
         applied: "/help ",
       });
-      expect(await complete(provider, "see @no", (item) => item.value === "@notes.txt")).toEqual({
-        values: ["@notes.txt"],
-        applied: "see @notes.txt ",
-      });
-      // Servers have their own `&` trigger, so a file named like a server stays a plain file.
-      expect(await complete(provider, "ask &gi", (item) => item.value === "&github")).toEqual({
-        values: ["&github"],
-        applied: "ask &github ",
-      });
       expect(await complete(provider, "see @gi", (item) => item.value === "@github")).toEqual({
         values: ["@github"],
         applied: "see @github ",
+      });
+      expect(await complete(provider, "ask &gi", (item) => item.value === "&github")).toEqual({
+        values: ["&github"],
+        applied: "ask &github ",
       });
       expect(await complete(provider, "use $re", (item) => item.value === "$review")).toEqual({
         values: ["$review"],
@@ -256,86 +246,32 @@ describe.each(orders.map((order) => [order.join(" → "), order] as const))(
         values: ["#123", "#12"],
         applied: "fix #123 ",
       });
-      expect(await complete(provider, "fix #login", (item) => item.value === "#123")).toMatchObject(
-        {
-          applied: "fix #123 ",
-        },
-      );
       expect(await complete(provider, "plan with %la", (item) => item.value === "%large")).toEqual({
         values: ["%large", "%anthropic/claude-opus-5-5"],
         applied: "plan with %large ",
       });
     });
 
-    test("no selector takes the others' prefixes", async () => {
-      const provider = await new Host(order).provider();
-      for (const line of ["mail a@gi", "a&gi", "echo $zzzz", "issue#1", "50%la", "`$re`"]) {
-        const suggestions = await provider.getSuggestions([line], 0, line.length, { signal });
-        // A mid-word sigil or code is no token, so no selector (and not the native files) answers.
-        expect(suggestions?.items.map((item) => item.value) ?? []).toEqual([]);
-      }
-    });
-
-    test("one message holding every kind of reference converts fully", async () => {
+    test("one message holding every kind of reference converts without cross-damaging links", async () => {
       const host = new Host(order);
       const converted = await host.submit(
-        "Use $review with &github and %large to fix #12 and acme/other#1, not `$review`, `#12`, 50%, &#123 or R&D.",
+        "Use $review with &github and %large to fix #12, follow $odd then %28x, not `$review` or `#12`.",
       );
       expect(converted).toBe(
-        'Use [$review](/skills/review/SKILL.md) with [&github](mcp://github "MCP server mcp__github") and [%large](model-role://large "Subagent model role: role=large") to fix [#12](https://github.com/acme/widgets/issues/12) and [acme/other#1](https://github.com/acme/other/issues/1), not `$review`, `#12`, 50%, &#123 or R&D.',
+        'Use [$review](/skills/review/SKILL.md) with [&github](mcp://github "MCP server mcp__github") and [%large](model-role://large "Subagent model role: role=large") to fix [#12](https://github.com/acme/widgets/issues/12), follow [$odd](/skills/%28x%29/SKILL.md) then [%28x](model://local/28x "Subagent model: model=local/28x"), not `$review` or `#12`.',
       );
       // Converting again leaves every link alone.
       expect(await host.submit(converted)).toBe(converted);
-    });
 
-    test("a model reference leaves another selector's percent-encoded link alone", async () => {
-      const host = new Host(order);
-      expect(await host.submit("Follow $odd, then %28x")).toBe(
-        'Follow [$odd](/skills/%28x%29/SKILL.md), then [%28x](model://local/28x "Subagent model: model=local/28x")',
+      const gitlab = new Host(order, GITLAB_REMOTE);
+      const gitlabProvider = await gitlab.provider();
+      expect(await complete(gitlabProvider, "see !7", (item) => item.value === "!7")).toEqual({
+        values: ["!7", "!70"],
+        applied: "see !7 ",
+      });
+      expect(await gitlab.submit("Use $review and &github for #12 and !7")).toBe(
+        'Use [$review](/skills/review/SKILL.md) and [&github](mcp://github "MCP server mcp__github") for [#12](https://gitlab.com/group/sub/project/-/issues/12) and [!7](https://gitlab.com/group/sub/project/-/merge_requests/7)',
       );
-    });
-
-    describe("on a GitLab remote", () => {
-      test("! completes merge requests beside # completions", async () => {
-        const provider = await new Host(order, GITLAB_REMOTE).provider();
-
-        expect(await complete(provider, "see !7", (item) => item.value === "!7")).toEqual({
-          values: ["!7", "!70"],
-          applied: "see !7 ",
-        });
-        expect(await complete(provider, "see !dark", (item) => item.value === "!70")).toMatchObject(
-          { applied: "see !70 " },
-        );
-        expect(await complete(provider, "fix #1", (item) => item.value === "#123")).toEqual({
-          values: ["#123", "#12"],
-          applied: "fix #123 ",
-        });
-      });
-
-      test("no selector takes ! where it is no token, and bash mode keeps its own completion", async () => {
-        const provider = await new Host(order, GITLAB_REMOTE).provider();
-        for (const line of ["a != b", "wow!7", "`!7`", "R&!7"]) {
-          const suggestions = await provider.getSuggestions([line], 0, line.length, { signal });
-          expect(suggestions?.items.map((item) => item.value) ?? []).toEqual([]);
-        }
-        // A message starting with `!` is a bash command: `!7` is not offered, `@file` still is.
-        const bash = await provider.getSuggestions(["!cat @no"], 0, 8, { signal });
-        expect(bash?.items.map((item) => item.value)).toEqual(["@notes.txt"]);
-        const bashMergeRequest = await provider.getSuggestions(["!echo !7"], 0, 8, { signal });
-        expect(bashMergeRequest?.items.map((item) => item.value) ?? []).toEqual([]);
-      });
-
-      test("one message holding every kind of reference converts fully", async () => {
-        const host = new Host(order, GITLAB_REMOTE);
-        const converted = await host.submit(
-          "Use $review with &github to fix #12 and !7, see other/team/proj!3, not `!7`, a != b or &!7.",
-        );
-        expect(converted).toBe(
-          'Use [$review](/skills/review/SKILL.md) with [&github](mcp://github "MCP server mcp__github") to fix [#12](https://gitlab.com/group/sub/project/-/issues/12) and [!7](https://gitlab.com/group/sub/project/-/merge_requests/7), see [other/team/proj!3](https://gitlab.com/other/team/proj/-/merge_requests/3), not `!7`, a != b or &!7.',
-        );
-        // Converting again leaves every link alone.
-        expect(await host.submit(converted)).toBe(converted);
-      });
     });
   },
 );

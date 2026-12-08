@@ -39,8 +39,6 @@ export const keys = {
   enter: "\r",
   escape: "\x1b",
   tab: "\t",
-  shiftTab: "\x1b[Z",
-  backspace: "\x7f",
   paste: (text: string) => `\x1b[200~${text}\x1b[201~`,
 } as const;
 

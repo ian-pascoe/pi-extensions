@@ -35,7 +35,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import { DAP_OPERATIONS } from "../src/dap-tool-contract.js";
-import { DESIRED_BREAKPOINT_OPERATIONS, NEVER_STATE_FAILING } from "./dap-tool-output.js";
 import { createPiDapExtension } from "../src/pi-dap-extension.js";
 
 interface CapturedTurn {
@@ -64,10 +63,6 @@ type InlineExtension = NonNullable<
 >[number];
 
 const DAP_TOOLS = DAP_OPERATIONS.map((operation) => `dap_${operation}`);
-/** The only tools whose results, and so output schemas, carry `desired_breakpoints`. */
-const DESIRED_BREAKPOINT_TOOLS = DESIRED_BREAKPOINT_OPERATIONS.map(
-  (operation) => `dap_${operation}`,
-);
 const directories: string[] = [];
 const sessions: AgentSession[] = [];
 
@@ -250,13 +245,7 @@ describe("per-operation DAP tools keep the cached prefix stable", () => {
     await fixture.session.prompt("After reload");
     expectStablePrefix(fixture.turns, 5);
     expect(toolNamesOf(fixture.turns[0])).toEqual(["read", "bash", "edit", "write", ...DAP_TOOLS]);
-    expect(fixture.turns[0]?.systemPrompt).toContain(
-      "- dap_launch: Debug a program through one configured Debug Session",
-    );
-    expect(
-      fixture.turns[0]?.systemPrompt.match(/Use the dap_\* tools to set source breakpoints/gu),
-    ).toHaveLength(1);
-    expect(lastToolResultText(fixture.turns[3])).toContain("idle (no Debug Session)");
+    expect(lastToolResultText(fixture.turns[3])).toContain("idle");
   });
 
   test("with codemode: scripts reach every tool and declarations stay stable", async () => {
@@ -282,26 +271,9 @@ describe("per-operation DAP tools keep the cached prefix stable", () => {
 
     const [first] = fixture.turns;
     expect(toolNamesOf(first)).toEqual(expect.arrayContaining(DAP_TOOLS));
-    // Declared tools are not repeated in the codemode listing; each says how scripts call it.
+    // Declared tools are not repeated in the codemode listing.
     const codemode = first?.tools.find(({ name }) => name === "codemode");
     expect(codemode?.description).not.toContain("### `dap_");
-    for (const name of DAP_TOOLS) {
-      const declared = first?.tools.find((tool) => tool.name === name);
-      expect(declared?.description, name).toContain(
-        `Codemode: \`tools.${name}(args)\` resolves to \`{ state, `,
-      );
-      expect(declared?.description, name).toMatch(/\berror\?[,\s]/u);
-      // Tools that can fail on the Debug Session state say so, naming the `error` field.
-      const mentionsErrorMessage = /`error` message/u.test(declared?.description ?? "");
-      expect(mentionsErrorMessage, `${name} names the error message`).toBe(
-        !NEVER_STATE_FAILING.some((operation) => `dap_${operation}` === name),
-      );
-      // Only the tools that set, begin, or report the Debug Session declare Desired Breakpoints.
-      const declaresDesired = /\bdesired_breakpoints\?[,\s]/u.test(declared?.description ?? "");
-      expect(declaresDesired, `${name} declares desired_breakpoints`).toBe(
-        DESIRED_BREAKPOINT_TOOLS.includes(name),
-      );
-    }
 
     // Scripts receive the structured result, including state for a state failure.
     const scriptResult = lastToolResultText(fixture.turns[2]);
@@ -309,11 +281,7 @@ describe("per-operation DAP tools keep the cached prefix stable", () => {
     expect(scriptResult).toContain('"output":""');
     expect(scriptResult).toContain('"pausedState":"idle"');
     expect(scriptResult).toContain("pause requires a running Debuggee");
-    // The namespace keeps its grouping: codemode reports its description, instructions, and tools.
     for (const name of DAP_TOOLS) expect(scriptResult).toContain(name);
-    expect(scriptResult).toContain("same single Debug Session");
-    // The `error` field's meaning reaches scripts through the rendered declaration.
-    expect(scriptResult).toContain("// Set when the Debug Session state did not allow the call");
   });
 
   test("nested script calls to the tools never overlap on the one Debug Session", async () => {

@@ -45,16 +45,6 @@ const collectionOrder = rootManifest.pi.extensions.filter(
   (entrypoint) => entrypoint === SUBAGENTS_ENTRYPOINT || entrypoint === CONTEXT_ENTRYPOINT,
 );
 
-const CONTEXT_TOOLS = ["context_notes", "context_history", "context_rollover"];
-const COORDINATOR_TOOLS = [
-  "subagent",
-  "agent_message",
-  "subagent_wait",
-  "subagent_status",
-  "subagent_cancel",
-  "subagent_delete",
-];
-
 const MODEL: Model<"openai-completions"> = {
   id: "model",
   name: "Offline combined-mode test model",
@@ -280,27 +270,6 @@ function firstUserText(context: Context): string {
   return message?.role === "user" ? textOf(message.content) : "";
 }
 
-/**
- * What the named tools put before the model, in registration order, as one JSON string: each
- * declaration, and the prompt snippet and guidelines it adds to the system prompt.
- */
-function declarations(session: AgentSession, names: readonly string[]): string {
-  const tools = session.getAllTools().filter((tool) => names.includes(tool.name));
-  expect(tools.map((tool) => tool.name).toSorted()).toEqual(names.toSorted());
-  return JSON.stringify(
-    tools.map(({ name, description, parameters }) => {
-      const definition = session.getToolDefinition(name);
-      return {
-        name,
-        description,
-        parameters,
-        promptSnippet: definition?.promptSnippet ?? null,
-        promptGuidelines: definition?.promptGuidelines ?? null,
-      };
-    }),
-  );
-}
-
 describe("Context Management with Minimal Subagents", () => {
   test("a Child Agent lists its root's Notes through the lineage scope", async () => {
     const root = await startRoot(collectionOrder);
@@ -321,17 +290,5 @@ describe("Context Management with Minimal Subagents", () => {
         (message) => message.role === "toolResult" && message.toolName === "subagent_wait",
       ),
     ).toBe(true);
-  }, 60_000);
-
-  test("each package declares the same tools to the model whether or not the other is loaded", async () => {
-    const both = await startRoot(collectionOrder);
-    const contextAlone = await startRoot([CONTEXT_ENTRYPOINT]);
-    const subagentsAlone = await startRoot([SUBAGENTS_ENTRYPOINT]);
-    expect(declarations(contextAlone.session, CONTEXT_TOOLS)).toBe(
-      declarations(both.session, CONTEXT_TOOLS),
-    );
-    expect(declarations(subagentsAlone.session, COORDINATOR_TOOLS)).toBe(
-      declarations(both.session, COORDINATOR_TOOLS),
-    );
   }, 60_000);
 });

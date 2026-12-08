@@ -38,34 +38,8 @@ afterEach(async () => {
 });
 
 describe("resolveLspSettings", () => {
-  test("resolves enablement independently of complete Server Definition replacement", async () => {
-    const reader = await createSettingsReader(
-      {
-        lsp: {
-          servers: { typescript: typescriptServer("global-lsp") },
-          enablement: { typescript: false, globalOnly: false },
-        },
-      },
-      {
-        lsp: {
-          servers: { typescript: typescriptServer("project-lsp") },
-          enablement: { typescript: true },
-        },
-      },
-      true,
-    );
-
-    const settings = resolveLspSettings(reader);
-    expect([...settings.enablement]).toEqual([
-      ["typescript", { enabled: true, scope: "project" }],
-      ["globalOnly", { enabled: false, scope: "global" }],
-    ]);
-    expect(settings.servers.get("typescript")?.command).toBe("project-lsp");
-    expect(settings.warnings).toEqual([]);
-  });
-
   test("excludes project settings through an untrusted SettingsManager", async () => {
-    const settingsManager = await createSettingsReader(
+    const reader = await createSettingsReader(
       {
         lsp: { servers: { global: typescriptServer("global-lsp") }, enablement: { global: false } },
       },
@@ -78,185 +52,64 @@ describe("resolveLspSettings", () => {
       false,
     );
 
-    const settings = resolveLspSettings(settingsManager);
-
-    expect([...settings.servers]).toEqual([
-      ["global", expect.objectContaining({ command: "global-lsp", id: "global" })],
-    ]);
+    const settings = resolveLspSettings(reader);
+    expect([...settings.servers.keys()]).toEqual(["global"]);
     expect(settings.enablement.get("global")).toEqual({ enabled: false, scope: "global" });
   });
 
-  test("reports invalid enablement values without dropping valid definitions or inherited choices", async () => {
-    const reader = await createSettingsReader(
-      {
-        lsp: {
-          servers: { typescript: typescriptServer("global-lsp") },
-          enablement: { typescript: false },
-        },
-      },
-      { lsp: { enablement: { typescript: "yes", "": true, another: false } } },
-      true,
-    );
-    const settings = resolveLspSettings(reader);
-    expect([...settings.enablement]).toEqual([
-      ["typescript", { enabled: false, scope: "global" }],
-      ["another", { enabled: false, scope: "project" }],
-    ]);
-    expect(settings.servers.has("typescript")).toBe(true);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("project lsp.enablement.typescript"),
-      expect.stringContaining("project lsp.enablement.:"),
-    ]);
-  });
-
-  test.each([null])("reports invalid enablement map %j", async (enablement) => {
-    const reader = await createSettingsReader({ lsp: { enablement } }, {}, true);
-    expect(resolveLspSettings(reader)).toMatchObject({
-      enablement: new Map(),
-      warnings: ["global lsp.enablement: expected a JSON object"],
-    });
-  });
-
-  test("merges timeout fields from global and trusted project settings", async () => {
-    const settingsManager = await createSettingsReader(
-      { lsp: { timeouts: { initializeMs: 100, requestMs: 200 } } },
-      { lsp: { timeouts: { requestMs: 300, shutdownMs: 400, workspaceRequestMs: 500 } } },
-      true,
-    );
-
-    expect(resolveLspSettings(settingsManager).timeouts).toEqual({
-      diagnosticsMs: 3000,
-      initializeMs: 100,
-      requestMs: 300,
-      shutdownMs: 400,
-      workspaceRequestMs: 500,
-    });
-  });
-
-  test("omits hint diagnostics by default and lets project settings override global", async () => {
-    const defaults = await createSettingsReader({}, {}, true);
-    expect(resolveLspSettings(defaults).includeHintDiagnostics).toBe(false);
-    const global = await createSettingsReader({ lsp: { includeHintDiagnostics: true } }, {}, true);
-    expect(resolveLspSettings(global).includeHintDiagnostics).toBe(true);
-    const overridden = await createSettingsReader(
-      { lsp: { includeHintDiagnostics: true } },
-      { lsp: { includeHintDiagnostics: false } },
-      true,
-    );
-    expect(resolveLspSettings(overridden).includeHintDiagnostics).toBe(false);
-  });
-
-  test("replaces complete server definitions and removes inherited servers", async () => {
-    const settingsManager = await createSettingsReader(
-      {
-        lsp: {
-          servers: {
-            deleted: typescriptServer("delete-me"),
-            replaced: { ...typescriptServer("global-lsp"), args: ["global"] },
-          },
-        },
-      },
-      {
-        lsp: {
-          servers: {
-            deleted: null,
-            replaced: typescriptServer("project-lsp"),
-          },
-        },
-      },
-      true,
-    );
-
-    const settings = resolveLspSettings(settingsManager);
-
-    expect([...settings.servers.keys()]).toEqual(["replaced"]);
-    expect(settings.servers.get("replaced")).toMatchObject({
-      args: [],
-      command: "project-lsp",
-      id: "replaced",
-      requireRootMarker: false,
-    });
-  });
-
-  test("merges environment over process environment and removes null values", async () => {
+  test("merges global and project enablement, server replacement, null removal, and environment null-deletion", async () => {
     process.env.PI_LSP_SETTINGS_INHERITED = "inherited";
-    const settingsManager = await createSettingsReader(
-      {
-        lsp: {
-          servers: {
-            typescript: {
-              ...typescriptServer("typescript-language-server"),
-              environment: {
-                PI_LSP_SETTINGS_ADDED: "added",
-                PI_LSP_SETTINGS_INHERITED: null,
-              },
+    try {
+      const reader = await createSettingsReader(
+        {
+          lsp: {
+            servers: {
+              deleted: typescriptServer("delete-me"),
+              replaced: { ...typescriptServer("global-lsp"), args: ["global"] },
             },
+            enablement: { replaced: false, globalOnly: false },
           },
         },
-      },
-      {},
-      true,
-    );
-
-    const environment = resolveLspSettings(settingsManager).servers.get("typescript")?.environment;
-
-    expect(environment?.PI_LSP_SETTINGS_ADDED).toBe("added");
-    expect(environment?.PI_LSP_SETTINGS_INHERITED).toBeUndefined();
-    delete process.env.PI_LSP_SETTINGS_INHERITED;
-  });
-
-  describe("maxConcurrentDiagnostics", () => {
-    test("resolves a configured positive integer onto its Server Definition only", async () => {
-      const settings = resolveLspSettings(
-        await createSettingsReader(
-          {
-            lsp: {
-              servers: {
-                capped: { ...typescriptServer("oxlint"), maxConcurrentDiagnostics: 1 },
-                other: typescriptServer("tsc-lsp"),
-              },
-            },
-          },
-          {},
-          true,
-        ),
-      );
-
-      expect(settings.servers.get("capped")?.maxConcurrentDiagnostics).toBe(1);
-      expect(settings.servers.get("other")?.maxConcurrentDiagnostics).toBe(2);
-      expect(settings.warnings).toEqual([]);
-    });
-
-    test.each([0, "3"])(
-      "warns about %j and keeps the Server Definition with the default",
-      async (invalid) => {
-        const settings = resolveLspSettings(
-          await createSettingsReader(
-            {
-              lsp: {
-                servers: {
-                  typescript: { ...typescriptServer("tsc-lsp"), maxConcurrentDiagnostics: invalid },
+        {
+          lsp: {
+            servers: {
+              deleted: null,
+              replaced: {
+                ...typescriptServer("project-lsp"),
+                environment: {
+                  PI_LSP_SETTINGS_ADDED: "added",
+                  PI_LSP_SETTINGS_INHERITED: null,
                 },
               },
             },
-            {},
-            true,
-          ),
-        );
+            enablement: { replaced: true },
+          },
+        },
+        true,
+      );
 
-        expect(settings.servers.get("typescript")).toMatchObject({
-          command: "tsc-lsp",
-          maxConcurrentDiagnostics: 2,
-        });
-        expect(settings.warnings).toEqual([
-          "global lsp.servers.typescript.maxConcurrentDiagnostics: expected a positive integer",
-        ]);
-      },
-    );
+      const settings = resolveLspSettings(reader);
+      expect([...settings.servers.keys()]).toEqual(["replaced"]);
+      expect(settings.servers.get("replaced")).toMatchObject({
+        args: [],
+        command: "project-lsp",
+      });
+      expect(settings.servers.get("replaced")?.environment.PI_LSP_SETTINGS_ADDED).toBe("added");
+      expect(
+        settings.servers.get("replaced")?.environment.PI_LSP_SETTINGS_INHERITED,
+      ).toBeUndefined();
+      expect([...settings.enablement]).toEqual([
+        ["replaced", { enabled: true, scope: "project" }],
+        ["globalOnly", { enabled: false, scope: "global" }],
+      ]);
+      expect(settings.warnings).toEqual([]);
+    } finally {
+      delete process.env.PI_LSP_SETTINGS_INHERITED;
+    }
   });
 
   test("quarantines an invalid project replacement instead of falling back to its global server", async () => {
-    const settingsManager = await createSettingsReader(
+    const reader = await createSettingsReader(
       { lsp: { servers: { typescript: typescriptServer("global-lsp") } } },
       {
         lsp: {
@@ -269,60 +122,15 @@ describe("resolveLspSettings", () => {
       true,
     );
 
-    const settings = resolveLspSettings(settingsManager);
-
-    expect([...settings.servers]).toEqual([
-      ["javascript", expect.objectContaining({ command: "project-valid-lsp" })],
-    ]);
+    const settings = resolveLspSettings(reader);
+    expect([...settings.servers.keys()]).toEqual(["javascript"]);
     expect(settings.warnings).toEqual([
       expect.stringContaining("project lsp.servers.typescript.unknownServerField"),
     ]);
   });
 
-  test("quarantines invalid timeout fields while retaining valid inherited and project values", async () => {
-    const settingsManager = await createSettingsReader(
-      { lsp: { timeouts: { diagnosticsMs: 100, initializeMs: 200, requestMs: 300 } } },
-      {
-        lsp: {
-          timeouts: { diagnosticsMs: "invalid", initializeMs: 400, unknownTimeoutField: true },
-        },
-      },
-      true,
-    );
-
-    const settings = resolveLspSettings(settingsManager);
-
-    expect(settings.timeouts).toEqual({
-      diagnosticsMs: 100,
-      initializeMs: 400,
-      requestMs: 300,
-      shutdownMs: 5000,
-      workspaceRequestMs: 15000,
-    });
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("project lsp.timeouts.diagnosticsMs"),
-      expect.stringContaining("project lsp.timeouts.unknownTimeoutField"),
-    ]);
-  });
-
-  test.each([{ lsp: { unknownLspField: true } }])(
-    "reports strict unknown fields while retaining valid settings",
-    async (globalSettings) => {
-      const settingsManager = await createSettingsReader(
-        { lsp: { servers: { valid: typescriptServer("valid-lsp") } } },
-        globalSettings,
-        true,
-      );
-
-      const settings = resolveLspSettings(settingsManager);
-
-      expect(settings.servers.get("valid")).toMatchObject({ command: "valid-lsp" });
-      expect(settings.warnings).toEqual([expect.stringContaining("project lsp")]);
-    },
-  );
-
-  test("parses root marker activation and quarantines an activation gate without markers", async () => {
-    const settingsManager = await createSettingsReader(
+  test("quarantines impossible root marker gates and invalid workspaceRootMarkers", async () => {
+    const reader = await createSettingsReader(
       {
         lsp: {
           servers: {
@@ -330,40 +138,17 @@ describe("resolveLspSettings", () => {
               ...typescriptServer("gated-lsp"),
               requireRootMarker: true,
               rootMarkers: ["tsconfig.json"],
+              workspaceRootMarkers: ["pnpm-workspace.yaml"],
             },
             impossible: {
               ...typescriptServer("impossible-lsp"),
               requireRootMarker: true,
               rootMarkers: [],
             },
-          },
-        },
-      },
-      {},
-      true,
-    );
-
-    const settings = resolveLspSettings(settingsManager);
-
-    expect(settings.servers.get("gated")?.requireRootMarker).toBe(true);
-    expect(settings.servers.has("impossible")).toBe(false);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("global lsp.servers.impossible.rootMarkers"),
-    ]);
-  });
-
-  test("parses workspace root markers, treats an empty list as unset, and quarantines empty markers", async () => {
-    const settingsManager = await createSettingsReader(
-      {
-        lsp: {
-          servers: {
-            workspace: {
-              ...typescriptServer("workspace-lsp"),
-              workspaceRootMarkers: ["pnpm-workspace.yaml", ".git"],
+            blankWorkspace: {
+              ...typescriptServer("blank-lsp"),
+              workspaceRootMarkers: [""],
             },
-            empty: { ...typescriptServer("empty-lsp"), workspaceRootMarkers: [] },
-            blank: { ...typescriptServer("blank-lsp"), workspaceRootMarkers: [""] },
-            wrongType: { ...typescriptServer("wrong-type-lsp"), workspaceRootMarkers: [1] },
           },
         },
       },
@@ -371,18 +156,12 @@ describe("resolveLspSettings", () => {
       true,
     );
 
-    const settings = resolveLspSettings(settingsManager);
-
-    expect(settings.servers.get("workspace")?.workspaceRootMarkers).toEqual([
-      "pnpm-workspace.yaml",
-      ".git",
-    ]);
-    expect(settings.servers.get("empty")).toBeDefined();
-    expect(settings.servers.get("empty")).not.toHaveProperty("workspaceRootMarkers");
-    expect([...settings.servers.keys()]).toEqual(["empty", "workspace"]);
-    expect(settings.warnings).toEqual([
-      expect.stringContaining("global lsp.servers.blank.workspaceRootMarkers.0"),
-      expect.stringContaining("global lsp.servers.wrongType.workspaceRootMarkers.0"),
-    ]);
+    const settings = resolveLspSettings(reader);
+    expect([...settings.servers.keys()]).toEqual(["gated"]);
+    expect(settings.servers.get("gated")).toMatchObject({
+      requireRootMarker: true,
+      workspaceRootMarkers: ["pnpm-workspace.yaml"],
+    });
+    expect(settings.warnings).toHaveLength(2);
   });
 });

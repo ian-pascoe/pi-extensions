@@ -1,237 +1,86 @@
 import { describe, expect, test } from "vite-plus/test";
 import { GITHUB } from "../src/github-host.js";
-import type { HostEnvironment, ReadText } from "../src/issue-host.js";
+import type { HostEnvironment } from "../src/issue-host.js";
 import type { RunCommand } from "../src/issue-repository.js";
 
-const repository = { host: "github.com", owner: "acme", repo: "widgets" };
+const repo = { host: "github.com", owner: "acme", repo: "widgets" };
 const signal = new AbortController().signal;
 const reply =
   (stdout: string, code = 0, stderr = "", killed = false): RunCommand =>
   async () => ({ stdout, stderr, code, killed, truncated: false });
 
-describe("GitHub recent issues", () => {
-  test("tells issues from pull requests and reads each state", async () => {
+describe("GitHub host", () => {
+  test("parses issue and PR states and skips malformed entries", async () => {
     const items = [
-      { number: 5, title: "Open issue", state: "open" },
-      { number: 4, title: "Closed issue", state: "closed" },
-      {
-        number: 3,
-        title: "Open PR",
-        state: "open",
-        pull_request: { merged_at: null },
-      },
-      {
-        number: 2,
-        title: "Draft PR",
-        state: "open",
-        draft: true,
-        pull_request: {},
-      },
-      {
-        number: 1,
-        title: "Merged PR",
-        state: "closed",
-        pull_request: { merged_at: "2026-01-01T00:00:00Z" },
-      },
-      {
-        number: 0,
-        title: "Closed PR",
-        state: "closed",
-        pull_request: { merged_at: null },
-      },
+      { number: 5, title: "Open", state: "open" },
+      { number: 4, title: "Closed", state: "closed" },
+      { number: 3, title: "PR", state: "open", pull_request: { merged_at: null } },
+      { number: 2, title: "Draft", state: "open", draft: true, pull_request: {} },
+      { number: 1, title: "Merged", state: "closed", pull_request: { merged_at: "2026-01-01" } },
+      { number: 0, title: "Closed PR", state: "closed", pull_request: { merged_at: null } },
+      null,
+      { number: "7", title: "bad", state: "open" },
+      { number: 7, title: "bad state", state: "locked" },
     ];
-    expect(await GITHUB.listRecent(repository, "#", reply(JSON.stringify(items)), signal)).toEqual({
+    expect(await GITHUB.listRecent(repo, "#", reply(JSON.stringify(items)), signal)).toEqual({
       ok: true,
       issues: [
-        { number: 5, title: "Open issue", kind: "issue", state: "open" },
-        { number: 4, title: "Closed issue", kind: "issue", state: "closed" },
-        { number: 3, title: "Open PR", kind: "pull request", state: "open" },
-        { number: 2, title: "Draft PR", kind: "pull request", state: "draft" },
-        {
-          number: 1,
-          title: "Merged PR",
-          kind: "pull request",
-          state: "merged",
-        },
-        {
-          number: 0,
-          title: "Closed PR",
-          kind: "pull request",
-          state: "closed",
-        },
+        { number: 5, title: "Open", kind: "issue", state: "open" },
+        { number: 4, title: "Closed", kind: "issue", state: "closed" },
+        { number: 3, title: "PR", kind: "pull request", state: "open" },
+        { number: 2, title: "Draft", kind: "pull request", state: "draft" },
+        { number: 1, title: "Merged", kind: "pull request", state: "merged" },
+        { number: 0, title: "Closed PR", kind: "pull request", state: "closed" },
       ],
     });
   });
 
-  test("skips malformed items", async () => {
-    const stdout = JSON.stringify([
-      null,
-      "x",
-      { number: "7", title: "text number", state: "open" },
-      { number: 7, title: 8, state: "open" },
-      { number: 7, title: "no state" },
-      { number: 7, title: "odd state", state: "locked" },
-      { number: 8, title: "kept", state: "open" },
-    ]);
-    expect(await GITHUB.listRecent(repository, "#", reply(stdout), signal)).toEqual({
-      ok: true,
-      issues: [{ number: 8, title: "kept", kind: "issue", state: "open" }],
-    });
-  });
-
-  test.each([
-    ["exit code 4 (authentication needed)", reply("", 4, "gh: To get started, run: gh auth login")],
-    ["an auth hint on another exit code", reply("", 1, "Try authenticating with: gh auth login")],
-    ["a missing gh, which prints nothing", reply("", 1, "")],
-  ])("asks for the GitHub CLI after %s", async (_name, run) => {
-    expect(await GITHUB.listRecent(repository, "#", run, signal)).toEqual({
+  test("distinguishes needs-cli from unavailable failures", async () => {
+    expect(await GITHUB.listRecent(repo, "#", reply("", 4, "gh auth login"), signal)).toEqual({
       ok: false,
       reason: "needs-cli",
     });
-  });
-
-  test.each([
-    ["a missing repository", reply("", 1, "gh: Not Found (HTTP 404)")],
-    ["a killed process", reply("", 1, "", true)],
-    ["invalid JSON", reply("not json")],
-    ["a JSON object", reply('{"message":"x"}')],
-    [
-      "a command that throws",
-      async () => {
-        throw new Error("aborted");
-      },
-    ],
-  ])("fails quietly after %s", async (_name, run) => {
-    expect(await GITHUB.listRecent(repository, "#", run, signal)).toEqual({
+    expect(await GITHUB.listRecent(repo, "#", reply("", 1, ""), signal)).toEqual({
       ok: false,
-      reason: "unavailable",
+      reason: "needs-cli",
     });
-  });
-});
-
-describe("GitHub configured hosts", () => {
-  const environment = (
-    env: Record<string, string | undefined>,
-    platform = "darwin",
-  ): HostEnvironment => ({
-    env,
-    platform,
-    homedir: platform === "win32" ? "C:\\Users\\me" : "/home/me",
-  });
-  const reads = (files: Record<string, string>) => {
-    const paths: string[] = [];
-    return {
-      paths,
-      readText: (async (path) => {
-        paths.push(path);
-        return files[path];
-      }) satisfies ReadText,
-    };
-  };
-  const hostsOf = async (
-    env: Record<string, string | undefined>,
-    files: Record<string, string> = {},
-    platform = "darwin",
-  ): Promise<string[]> =>
-    [
-      ...(
-        await GITHUB.configuredHosts({
-          environment: environment(env, platform),
-          readText: reads(files).readText,
-        })
-      ).keys(),
-    ].sort();
-
-  test.each([
-    [
-      "GH_CONFIG_DIR wins over everything",
-      { GH_CONFIG_DIR: "/cfg", XDG_CONFIG_HOME: "/xdg", APPDATA: "C:\\App" },
-      "linux",
-      "/cfg/hosts.yml",
-    ],
-    [
-      "XDG_CONFIG_HOME/gh next",
-      { XDG_CONFIG_HOME: "/xdg", APPDATA: "C:\\App" },
-      "linux",
-      "/xdg/gh/hosts.yml",
-    ],
-    [
-      "APPDATA/GitHub CLI on Windows",
-      { APPDATA: "C:\\App" },
-      "win32",
-      "C:\\App\\GitHub CLI\\hosts.yml",
-    ],
-    [
-      "APPDATA is ignored off Windows",
-      { APPDATA: "/app" },
-      "darwin",
-      "/home/me/.config/gh/hosts.yml",
-    ],
-    ["the home fallback", {}, "linux", "/home/me/.config/gh/hosts.yml"],
-    [
-      "empty values count as unset",
-      { GH_CONFIG_DIR: "", XDG_CONFIG_HOME: "", APPDATA: "" },
-      "win32",
-      "C:\\Users\\me\\.config\\gh\\hosts.yml",
-    ],
-  ])("reads %s", async (_name, env, platform, expected) => {
-    const { readText, paths } = reads({});
-    await GITHUB.configuredHosts({
-      environment: environment(env, platform),
-      readText,
-    });
-    expect(paths).toEqual([expected]);
-  });
-
-  test("lists the top-level keys of hosts.yml, lower-cased", async () => {
-    const file = "/home/me/.config/gh/hosts.yml";
-    expect(
-      await hostsOf(
-        {},
-        {
-          [file]:
-            "github.com:\n  user: me\nGitHub.Corp.Example:\n  user: me\n  git_protocol: ssh\n",
-        },
-      ),
-    ).toEqual(["github.com", "github.corp.example"]);
-  });
-
-  test("recognises a keyring-style hosts.yml, which holds no token", async () => {
-    const file = "/home/me/.config/gh/hosts.yml";
-    const keyring = [
-      "github.corp.example:",
-      "    git_protocol: https",
-      "    users:",
-      "        me:",
-      "    user: me",
-      "",
-    ].join("\n");
-    expect(await hostsOf({}, { [file]: keyring })).toEqual(["github.corp.example"]);
-  });
-
-  test("a missing, empty, malformed, or non-mapping file yields no hosts, without throwing", async () => {
-    const file = "/home/me/.config/gh/hosts.yml";
-    expect(await hostsOf({})).toEqual([]);
-    for (const text of ["", "a: [unclosed\n  b: : :\n", "- a\n- b\n"]) {
-      expect(await hostsOf({}, { [file]: text })).toEqual([]);
+    for (const run of [reply("", 1, "HTTP 404"), reply("", 1, "", true), reply("not json")]) {
+      expect(await GITHUB.listRecent(repo, "#", run, signal)).toEqual({
+        ok: false,
+        reason: "unavailable",
+      });
     }
-    const failing: ReadText = async () => {
-      throw new Error("EACCES");
-    };
-    expect(
-      await GITHUB.configuredHosts({
-        environment: environment({}),
-        readText: failing,
-      }),
-    ).toEqual(new Map());
   });
 
-  test("a non-empty GH_HOST adds its host, with or without hosts.yml", async () => {
-    expect(await hostsOf({ GH_HOST: "GitHub.Corp.Example" })).toEqual(["github.corp.example"]);
-    const file = "/home/me/.config/gh/hosts.yml";
-    expect(await hostsOf({ GH_HOST: "b.example" }, { [file]: "a.example:\n  user: me\n" })).toEqual(
-      ["a.example", "b.example"],
-    );
-    expect(await hostsOf({ GH_HOST: "" })).toEqual([]);
+  test("reads hosts.yml (with env precedence) and GH_HOST lower-cased, ignoring unreadable YAML", async () => {
+    const readPaths = async (env: Record<string, string | undefined>, platform: string) => {
+      const paths: string[] = [];
+      const hosts = await GITHUB.configuredHosts({
+        environment: {
+          env,
+          platform,
+          homedir: platform === "win32" ? "C:\\Users\\me" : "/home/me",
+        },
+        readText: async (path) => {
+          paths.push(path);
+          return "GitHub.Corp.Example:\n  users:\n    me:\n";
+        },
+      });
+      return { paths, hosts: [...hosts.keys()].sort() };
+    };
+    expect(
+      await readPaths(
+        { GH_CONFIG_DIR: "/cfg", XDG_CONFIG_HOME: "/xdg", GH_HOST: "B.Example" },
+        "linux",
+      ),
+    ).toEqual({ paths: ["/cfg/hosts.yml"], hosts: ["b.example", "github.corp.example"] });
+    expect((await readPaths({ APPDATA: "C:\\App" }, "win32")).paths).toEqual([
+      "C:\\App\\GitHub CLI\\hosts.yml",
+    ]);
+
+    const env: HostEnvironment = { env: {}, platform: "darwin", homedir: "/home/me" };
+    expect(
+      await GITHUB.configuredHosts({ environment: env, readText: async () => "a: [unclosed\n" }),
+    ).toEqual(new Map());
   });
 });

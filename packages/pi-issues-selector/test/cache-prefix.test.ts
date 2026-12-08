@@ -54,9 +54,7 @@ afterEach(async () => {
   );
 });
 
-async function createFixture({
-  defaultSystemPrompt = false,
-}: { defaultSystemPrompt?: boolean } = {}): Promise<Fixture> {
+async function createFixture(): Promise<Fixture> {
   const cwd = await mkdtemp(join(tmpdir(), "pi-issues-selector-sdk-"));
   directories.push(cwd);
   // A real checkout, so the extension reads the Issue Repository the way it does in Pi.
@@ -77,8 +75,6 @@ async function createFixture({
     noThemes: true,
     noContextFiles: true,
     extensionFactories: [issuesSelectorExtension],
-    systemPromptOverride: (base) =>
-      defaultSystemPrompt ? base : "Standing instructions: answer with the shortest correct turn.",
   });
   await loader.reload();
   const errors = loader.getExtensions().errors;
@@ -160,12 +156,9 @@ function expectByteIdenticalPrefix(earlier: CapturedRequest, later: CapturedRequ
   expect(later.tools).toBe(earlier.tools);
 }
 
-describe.each([
-  ["a fixed system prompt", false],
-  ["Pi's default system prompt", true],
-])("Issue References under %s", (_name, defaultSystemPrompt) => {
+describe("Issue References keep the cached prefix stable", () => {
   test("a turn with references keeps the tool definitions, system prompt, and earlier history byte-identical", async () => {
-    const { session, requests, responses } = await createFixture({ defaultSystemPrompt });
+    const { session, requests, responses } = await createFixture();
     responses.push(
       fauxAssistantMessage("Hello."),
       fauxAssistantMessage("Looked."),

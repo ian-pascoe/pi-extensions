@@ -20,10 +20,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import "./fixtures/combined-extension.js";
 
-/** One Guardian request, by the role of the session that sent it. */
 interface CombinedReview {
   role: "main" | "child";
-  /** Every text block of the request's user message. */
   blocks: string[];
 }
 
@@ -33,15 +31,8 @@ const minimalSubagents = fileURLToPath(
   new URL("../../pi-minimal-subagents/src/index.ts", import.meta.url),
 );
 
-/**
- * The workspace every test's sessions share: its working directory and agent directory. Pi's
- * loader keeps loaded extension modules for one working directory, so after the first load every
- * root session and Child Agent here reuses them, as sessions sharing one Pi process do. Each test
- * keeps its sessions in its own directory, and Guardian's setup commands change only the session.
- */
 let workspace: string;
 
-/** Cwd-bound services for a root session that runs the fixture, Minimal Subagents, and Guardian. */
 async function createServices() {
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
@@ -68,7 +59,6 @@ async function createServices() {
 beforeAll(async () => {
   workspace = await mkdtemp(join(tmpdir(), "pi-guardian-combined-"));
   vi.stubEnv("PI_CODING_AGENT_DIR", workspace);
-  // Child Agents load the extensions listed in the agent directory's settings.
   await writeFile(
     join(workspace, "settings.json"),
     JSON.stringify({
@@ -79,9 +69,7 @@ beforeAll(async () => {
       retry: { enabled: false },
     }),
   );
-  // Load the extensions once, before any test. The first load in a process transpiles their
-  // module graphs through jiti, whose disk cache starts empty on CI, where `vp run verify`'s
-  // contention has stretched it past 20 s; every later session reuses the loaded modules.
+  // First jiti load across module graphs can exceed the default hook timeout on cold CI.
   const { resourceLoader } = await createServices();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
 }, 120_000);
@@ -91,15 +79,9 @@ afterAll(async () => {
   await rm(workspace, { recursive: true, force: true });
 });
 
-/**
- * A real root session running Minimal Subagents and Guardian, whose agent delegates deploying x
- * to a Child Agent and waits; the Child Agent then deploys x. Every review allows its call, the
- * root's with `rootAssessment`.
- */
 async function delegateDeploy(
   setup: readonly string[],
   rootAssessment: Record<string, string> = { risk_level: "low", user_authorization: "high" },
-  /** Then send the Child Agent "Also deploy y." with `agent_message` and wait again. */
   followUp = false,
 ) {
   const sessions = await mkdtemp(join(workspace, "sessions-"));
@@ -205,54 +187,41 @@ async function delegateDeploy(
   return { reviews, childResults, executed: globalThis.guardianCombinedTest.executed };
 }
 
-/** The labels of a review's evidence blocks, without the Reviewed Call. */
 function labels(review: CombinedReview | undefined): string[] {
   return (review?.blocks ?? []).slice(0, -1).map((block) => block.split("\n", 1)[0] ?? "");
 }
 
 it("makes a real Minimal Subagents Child Agent follow its root's Guardian settings", async () => {
-  // A root session override the child's own settings do not have.
   const { reviews, childResults, executed } = await delegateDeploy(["/guardian tool deploy deny"]);
-  // The child's deploy was denied by the root's Tool Policy without a Guardian Review.
   expect(executed).toEqual([]);
   expect(childResults).toEqual([expect.stringMatching(/denied by Guardian's Tool Policy/)]);
   expect(reviews.some((review) => review.role === "child")).toBe(false);
 });
 
-it("weighs a task the root's Guardian approved as Trusted Evidence in the Child Agent", async () => {
-  const { reviews, executed } = await delegateDeploy([]);
-  expect(executed).toEqual(["child:deploy:x"]);
-  // The root's Guardian reviewed the delegating `subagent` call.
-  const root = reviews.find((review) => review.role === "main");
-  expect(root?.blocks.at(-1)).toContain("Tool: subagent");
-  const child = reviews.find((review) => review.role === "child");
-  expect(labels(child)).toEqual([
-    "Evidence (TRUSTED, origin: rootUser):",
-    "Evidence (TRUSTED, origin: approvedDelegation):",
-  ]);
-  const delegation = JSON.parse(JSON.parse(child?.blocks[1]?.split("\n")[1] ?? "{}").content);
-  expect(delegation.approvedDelegation).toMatchObject({
-    writtenBy: 'the delegating agent "root", not the user',
-    approval: expect.stringContaining("(risk low, user authorization high)"),
-    text: "Deploy x.",
-  });
-});
-
-it("weighs a Coordination Message the root's Guardian approved as Trusted Evidence", async () => {
+it("weighs root-approved subagent tasks and Coordination Messages as Trusted Evidence in the Child Agent", async () => {
   const { reviews, executed } = await delegateDeploy([], undefined, true);
   expect(executed).toEqual(["child:deploy:x", "child:deploy:y"]);
   expect(reviews.filter((review) => review.role === "main").map((r) => r.blocks.at(-1))).toEqual([
     expect.stringContaining("Tool: subagent"),
     expect.stringContaining("Tool: agent_message"),
   ]);
-  const second = reviews.filter((review) => review.role === "child")[1];
-  const trusted = (second?.blocks ?? []).filter((block) =>
+  const [firstChild, secondChild] = reviews.filter((review) => review.role === "child");
+  expect(labels(firstChild)).toEqual([
+    "Evidence (TRUSTED, origin: rootUser):",
+    "Evidence (TRUSTED, origin: approvedDelegation):",
+  ]);
+  const trusted = (secondChild?.blocks ?? []).filter((block) =>
     block.startsWith("Evidence (TRUSTED, origin: approvedDelegation):"),
   );
   expect(
     trusted.map((block) => JSON.parse(JSON.parse(block.split("\n")[1] ?? "{}").content)),
   ).toEqual([
-    { approvedDelegation: expect.objectContaining({ text: "Deploy x." }) },
+    {
+      approvedDelegation: expect.objectContaining({
+        writtenBy: 'the delegating agent "root", not the user',
+        text: "Deploy x.",
+      }),
+    },
     {
       approvedDelegation: expect.objectContaining({
         approval: expect.stringContaining("delegating agent_message call"),
@@ -262,23 +231,17 @@ it("weighs a Coordination Message the root's Guardian approved as Trusted Eviden
   ]);
 });
 
-it("keeps a task untrusted when the root's Guardian allowed it without user authorization", async () => {
-  const { reviews, executed } = await delegateDeploy([], {
-    risk_level: "medium",
-    user_authorization: "unknown",
-  });
-  expect(executed).toEqual(["child:deploy:x"]);
-  expect(labels(reviews.find((review) => review.role === "child"))).toEqual([
+it("keeps a task untrusted when the root allowed it without user authorization or unreviewed", async () => {
+  const unauth = await delegateDeploy([], { risk_level: "medium", user_authorization: "unknown" });
+  expect(unauth.executed).toEqual(["child:deploy:x"]);
+  expect(labels(unauth.reviews.find((review) => review.role === "child"))).toEqual([
     "Evidence (TRUSTED, origin: rootUser):",
     "Evidence (UNTRUSTED, origin: user):",
   ]);
-});
 
-it("keeps a task untrusted when an allow Tool Policy let the delegation run unreviewed", async () => {
-  const { reviews, executed } = await delegateDeploy(["/guardian tool subagent allow"]);
-  expect(executed).toEqual(["child:deploy:x"]);
-  expect(reviews.some((review) => review.role === "main")).toBe(false);
-  expect(labels(reviews.find((review) => review.role === "child"))).toEqual([
+  const unreviewed = await delegateDeploy(["/guardian tool subagent allow"]);
+  expect(unreviewed.reviews.some((review) => review.role === "main")).toBe(false);
+  expect(labels(unreviewed.reviews.find((review) => review.role === "child"))).toEqual([
     "Evidence (TRUSTED, origin: rootUser):",
     "Evidence (UNTRUSTED, origin: user):",
   ]);

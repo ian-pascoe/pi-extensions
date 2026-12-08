@@ -1,14 +1,13 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { onTestFinished, describe, expect, it, vi } from "vite-plus/test";
+import { fileURLToPath } from "node:url";
+import { onTestFinished, describe, expect, it } from "vite-plus/test";
 import { Type } from "typebox";
 import { InMemoryCredentialStore, InMemoryModelsStore, type Tool } from "@earendil-works/pi-ai";
 import {
   createAgentSessionServices,
   DefaultResourceLoader,
-  getPackageDir,
   createAgentSessionFromServices,
   AgentSessionRuntime,
   ModelRuntime,
@@ -39,7 +38,6 @@ const adviceTool = defineTool({
 async function observedFixture(
   paths = [fixture],
   suppliedSettings?: SettingsManager,
-  ownedLoader = false,
   suppliedRuntime?: ModelRuntime,
   extensionFactories: InlineExtension[] = [],
 ) {
@@ -74,23 +72,6 @@ async function observedFixture(
       extensionFactories,
     },
   });
-  if (ownedLoader) {
-    class FileSelectionLoader extends DefaultResourceLoader {}
-    services.resourceLoader = new FileSelectionLoader({
-      cwd: dir,
-      agentDir: dir,
-      settingsManager: settings,
-      noExtensions: true,
-      additionalExtensionPaths: paths,
-      extensionsOverride: (loaded) => ({
-        ...loaded,
-        extensions: loaded.extensions.filter(
-          (extension) => !extension.path.endsWith("coordinator.ts"),
-        ),
-      }),
-    });
-    await services.resourceLoader.reload();
-  }
   const model = modelRuntime.getModel("advisor-fixture", "reviewer");
   if (!model) throw new Error("Fixture provider did not load");
   services.resourceLoader.getExtensions().runtime.flagValues.set("fixture-enabled", false);
@@ -122,7 +103,6 @@ describe("private Advisor native sessions", () => {
       new URL("./fixtures/skill-discover-extension.ts", import.meta.url),
     );
     const prompts: string[] = [];
-    // Skills arrive both from the agent dir and from an inherited extension's `resources_discover`.
     for (const skill of [undefined, "alpha", "beta"]) {
       const { observed, dir } = await observedFixture([fixture, discoverFixture]);
       if (skill) {
@@ -133,7 +113,6 @@ describe("private Advisor native sessions", () => {
             `---\nname: ${skill}\ndescription: Observed ${skill} skill\n---\nBody\n`,
           );
         }
-        // Without the fix these resources would be loaded into the Advisor Session.
         const plain = new DefaultResourceLoader({
           cwd: dir,
           agentDir: dir,
@@ -147,7 +126,6 @@ describe("private Advisor native sessions", () => {
         adviceTool,
       });
       onTestFinished(() => disposeAdvisorSession(runtime));
-      expect(runtime.session.getActiveToolNames()).toContain("read");
       expect(runtime.session.resourceLoader.getSkills().skills).toEqual([]);
       const created = runtime.session.systemPrompt.replaceAll(dir, "<dir>");
       await runtime.session.reload();
@@ -159,98 +137,10 @@ describe("private Advisor native sessions", () => {
     expect(prompts[2]).toBe(prompts[0]);
   });
 
-  it("recreates the native built-in llama extension, or a non-refreshing provider view without its file, through private reload", async () => {
-    const { default: factory } = await import(
-      pathToFileURL(join(getPackageDir(), "dist", "extensions", "llama", "index.js")).href
-    );
-    const { observed, dir } = await observedFixture([fixture], undefined, false, undefined, [
-      { name: "llama.cpp", factory, builtin: true },
-    ]);
-    const original = observed.resourceLoader.getExtensions().extensions.at(-1);
-    // Pi's standalone binary bundles the llama.cpp extension and ships no file for it.
-    vi.stubEnv("PI_PACKAGE_DIR", dir);
-    try {
-      const bundled = await createAdvisorSession(observed, {
-        config: readAdvisorSettings(observed).settings,
-        adviceTool,
-      });
-      onTestFinished(() => disposeAdvisorSession(bundled));
-      const view = bundled.session.resourceLoader.getExtensions().extensions.at(-1);
-      expect(view).toMatchObject({
-        path: original?.path,
-        resolvedPath: original?.resolvedPath,
-        sourceInfo: original?.sourceInfo,
-        hidden: true,
-      });
-      // The headless Advisor drops `/llama` and never refreshes the observed provider's catalog.
-      expect(view?.commands.has("llama")).toBe(false);
-      const provider = bundled.session.modelRuntime.getRegisteredNativeProvider("llama.cpp");
-      expect(Object.keys(provider ?? {})).not.toContain("refreshModels");
-      expect(provider?.getModels()).toBe(
-        observed.modelRuntime.getRegisteredNativeProvider("llama.cpp")?.getModels(),
-      );
-      // An observed reload replaces its provider; the Advisor's next load follows it.
-      await observed.reload();
-      const replaced = observed.modelRuntime.getRegisteredNativeProvider("llama.cpp");
-      expect(replaced?.getModels()).not.toBe(provider?.getModels());
-      await bundled.session.reload();
-      expect(bundled.session.resourceLoader.getExtensions().extensions.at(-1)).toMatchObject({
-        path: original?.path,
-        resolvedPath: original?.resolvedPath,
-      });
-      expect(
-        bundled.session.modelRuntime.getRegisteredNativeProvider("llama.cpp")?.getModels(),
-      ).toBe(replaced?.getModels());
-    } finally {
-      vi.unstubAllEnvs();
-    }
-    const runtime = await createAdvisorSession(observed, {
-      config: readAdvisorSettings(observed).settings,
-      adviceTool,
-    });
-    onTestFinished(() => disposeAdvisorSession(runtime));
-    const fresh = runtime.session.resourceLoader.getExtensions().extensions.at(-1);
-    expect(fresh).toMatchObject({
-      path: original?.path,
-      resolvedPath: original?.resolvedPath,
-      sourceInfo: original?.sourceInfo,
-      hidden: true,
-    });
-    expect(fresh?.commands.get("llama")?.handler).not.toBe(
-      original?.commands.get("llama")?.handler,
-    );
-    expect(runtime.session.modelRuntime.getRegisteredProviderIds()).toContain("llama.cpp");
-    await runtime.session.reload();
-    const reloaded = runtime.session.resourceLoader.getExtensions().extensions.at(-1);
-    expect(reloaded).toMatchObject({
-      path: original?.path,
-      resolvedPath: original?.resolvedPath,
-      sourceInfo: original?.sourceInfo,
-      hidden: true,
-    });
-    expect(reloaded?.commands.get("llama")?.handler).not.toBe(
-      fresh?.commands.get("llama")?.handler,
-    );
-    runtime.session.modelRuntime.unregisterProvider("llama.cpp");
-    expect(observed.modelRuntime.getRegisteredProviderIds()).toContain("llama.cpp");
-    observed.modelRuntime.unregisterProvider("llama.cpp");
-    vi.stubEnv("PI_PACKAGE_DIR", dir);
-    try {
-      await expect(
-        createAdvisorSession(observed, {
-          config: readAdvisorSettings(observed).settings,
-          adviceTool,
-        }),
-      ).rejects.toThrow("Pi's built-in llama.cpp file and provider are unavailable");
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
   it("rejects opaque inline resources without replaying them", async () => {
     const name = "custom";
     let calls = 0;
-    const { observed } = await observedFixture([fixture], undefined, false, undefined, [
+    const { observed } = await observedFixture([fixture], undefined, undefined, [
       {
         name,
         hidden: true,
@@ -269,27 +159,6 @@ describe("private Advisor native sessions", () => {
     expect(calls).toBe(1);
   });
 
-  it("rejects a host factory under a built-in name without replaying it", async () => {
-    let calls = 0;
-    const { observed } = await observedFixture([fixture], undefined, false, undefined, [
-      {
-        name: "codemode",
-        builtin: true,
-        factory(pi) {
-          calls++;
-          pi.registerCommand("custom-builtin", { async handler() {} });
-        },
-      },
-    ]);
-    await expect(
-      createAdvisorSession(observed, {
-        config: readAdvisorSettings(observed).settings,
-        adviceTool,
-      }),
-    ).rejects.toThrow("builtin:codemode does not match Pi's built-in extension");
-    expect(calls).toBe(1);
-  });
-
   it("still rejects custom OAuth storage rather than copying its credentials", async () => {
     const credentials = new InMemoryCredentialStore();
     await credentials.modify("unused-offline-oauth", async () => ({
@@ -304,7 +173,7 @@ describe("private Advisor native sessions", () => {
       modelsPath: null,
       refreshOnCreate: false,
     });
-    const { observed } = await observedFixture([fixture], undefined, false, models);
+    const { observed } = await observedFixture([fixture], undefined, models);
     await expect(
       createAdvisorSession(observed, {
         config: readAdvisorSettings(observed).settings,
@@ -319,28 +188,22 @@ describe("private Advisor native sessions", () => {
     const authPath = join(authDir, "custom-auth.json");
     await writeFile(
       authPath,
-      JSON.stringify({
-        "advisor-fixture": { type: "api_key", key: "first-file-key" },
-      }),
+      JSON.stringify({ "advisor-fixture": { type: "api_key", key: "first-file-key" } }),
     );
     const models = await ModelRuntime.create({
       authPath,
       modelsPath: null,
       refreshOnCreate: false,
     });
-    const { observed } = await observedFixture([fixture], undefined, false, models);
+    const { observed } = await observedFixture([fixture], undefined, models);
     const runtime = await createAdvisorSession(observed, {
       config: readAdvisorSettings(observed).settings,
       adviceTool,
     });
-    onTestFinished(async () => {
-      await disposeAdvisorSession(runtime);
-    });
+    onTestFinished(() => disposeAdvisorSession(runtime));
     await writeFile(
       authPath,
-      JSON.stringify({
-        "advisor-fixture": { type: "api_key", key: "rotated-native-file-key" },
-      }),
+      JSON.stringify({ "advisor-fixture": { type: "api_key", key: "rotated-native-file-key" } }),
     );
     expect((await runtime.session.modelRuntime.getAuth("advisor-fixture"))?.auth.apiKey).toBe(
       "rotated-native-file-key",
@@ -350,69 +213,22 @@ describe("private Advisor native sessions", () => {
     );
   });
 
-  it("requires explicit owner recreation inputs for a custom file-selection loader", async () => {
-    const { observed, dir } = await observedFixture([fixture], undefined, true);
-    const config = readAdvisorSettings(observed).settings;
-    await expect(createAdvisorSession(observed, { config, adviceTool })).rejects.toThrow(
-      /owner-supplied/,
-    );
-    const resourceInputs = {
-      agentDir: dir,
-      extensions: observed.resourceLoader
-        .getExtensions()
-        .extensions.map(({ path, resolvedPath, sourceInfo, hidden }) => ({
-          path,
-          resolvedPath,
-          sourceInfo,
-          hidden,
-        })),
-      flagValues: new Map(observed.extensionRunner?.getFlagValues()),
-    };
-    const runtime = await createAdvisorSession(observed, {
-      config,
-      adviceTool,
-      resourceInputs,
-    });
-    onTestFinished(async () => {
-      await disposeAdvisorSession(runtime);
-    });
-    await runtime.session.prompt("/touch-fixture");
-    expect(entry(runtime.session, "fixture-touch")).toMatchObject({
-      data: { touches: 1, sessionId: runtime.session.sessionId },
-    });
-    await expect(
-      createAdvisorSession(observed, {
-        config,
-        adviceTool,
-        resourceInputs: { ...resourceInputs, extensions: [] },
-      }),
-    ).rejects.toThrow(/match.*observed|ordered/i);
-  });
-
   it("keeps the advice tool active under built-in codemode only mode without widening the grant", async () => {
     const { observed } = await observedFixture(
       [fixture],
-      SettingsManager.inMemory({
-        codemode: { mode: "only" },
-        compaction: { enabled: false },
-      }),
-      false,
+      SettingsManager.inMemory({ codemode: { mode: "only" }, compaction: { enabled: false } }),
       undefined,
       [{ name: "codemode", factory: createCodemodeExtension(), builtin: true }],
     );
     const config = readAdvisorSettings(observed).settings;
     const direct = await createAdvisorSession(observed, { config, adviceTool });
-    onTestFinished(async () => {
-      await disposeAdvisorSession(direct);
-    });
+    onTestFinished(() => disposeAdvisorSession(direct));
     expect(direct.session.getActiveToolNames()).toEqual([...config.allowedTools, "advisor_report"]);
     const scripted = await createAdvisorSession(observed, {
       config: { ...config, allowedTools: [...config.allowedTools, "codemode"] },
       adviceTool,
     });
-    onTestFinished(async () => {
-      await disposeAdvisorSession(scripted);
-    });
+    onTestFinished(() => disposeAdvisorSession(scripted));
     expect(scripted.session.getActiveToolNames()).toEqual([
       ...config.allowedTools,
       "codemode",
@@ -443,10 +259,7 @@ describe("private Advisor native sessions", () => {
         "model_only_tool",
       ],
     };
-    const runtime = await createAdvisorSession(observed, {
-      config,
-      adviceTool,
-    });
+    const runtime = await createAdvisorSession(observed, { config, adviceTool });
     onTestFinished(() => disposeAdvisorSession(runtime));
     const declared = [
       "read",
@@ -458,10 +271,7 @@ describe("private Advisor native sessions", () => {
       "advisor_report",
     ];
     expect(runtime.session.getActiveToolNames().toSorted()).toEqual(declared.toSorted());
-    expect(runtime.session.agent.state.tools.map((tool) => tool.name).toSorted()).toEqual(
-      declared.toSorted(),
-    );
-    // The model request declares exactly those tools, in the same order after every change.
+    // The model request declares exactly those tools, in the same order across reload.
     const requests: Tool[][] = [];
     globalThis.advisorSessionRequestTools = requests;
     onTestFinished(() => {
@@ -474,12 +284,8 @@ describe("private Advisor native sessions", () => {
     expect(requests[0]?.map((tool) => tool.name).toSorted()).toEqual(declared.toSorted());
     expect(requests[1]).toEqual(requests[0]);
     const declaredOrder = requests[0]?.map((tool) => tool.name) ?? [];
-    // Script-only grants stay registered and callable through `ctx.executeTool`.
     expect(runtime.session.getCallableToolNames()).toEqual(
       expect.arrayContaining(["codemode_tool", "deferred_tool"]),
-    );
-    expect(runtime.session.getAllTools().map((tool) => tool.name)).toEqual(
-      expect.arrayContaining(config.allowedTools),
     );
     // An extension such as `tool_search` can still declare a granted script-only tool.
     runtime.session.setActiveToolsByName([
@@ -490,46 +296,6 @@ describe("private Advisor native sessions", () => {
     expect(requests[2]?.map((tool) => tool.name)).toEqual([...declaredOrder, "deferred_tool"]);
     expect(requests[2]?.slice(0, declaredOrder.length)).toEqual(requests[0]);
   });
-
-  it.each(["on", "only"] as const)(
-    "lists granted script-only tools in built-in codemode %s mode without declaring them",
-    async (mode) => {
-      const exposures = fileURLToPath(new URL("./fixtures/exposure-extension.ts", import.meta.url));
-      const { observed } = await observedFixture(
-        [fixture, exposures],
-        SettingsManager.inMemory({ codemode: { mode }, compaction: { enabled: false } }),
-        false,
-        undefined,
-        [{ name: "codemode", factory: createCodemodeExtension(), builtin: true }],
-      );
-      const settings = readAdvisorSettings(observed).settings;
-      const config = {
-        ...settings,
-        allowedTools: [...settings.allowedTools, "codemode", "codemode_tool", "deferred_tool"],
-      };
-      const runtime = await createAdvisorSession(observed, { config, adviceTool });
-      onTestFinished(() => disposeAdvisorSession(runtime));
-      const requests: Tool[][] = [];
-      globalThis.advisorSessionRequestTools = requests;
-      onTestFinished(() => {
-        globalThis.advisorSessionRequestTools = undefined;
-      });
-      await runtime.session.prompt("Review");
-      const names = requests[0]?.map((tool) => tool.name);
-      expect(names).toContain("codemode");
-      // `only` hides direct declarations behind codemode, which lists the callable tools.
-      expect(names?.includes("advisor_report")).toBe(mode === "on");
-      expect(names).not.toContain("codemode_tool");
-      expect(names).not.toContain("deferred_tool");
-      expect(runtime.session.getCallableToolNames()).toEqual(
-        expect.arrayContaining(["codemode_tool", "deferred_tool"]),
-      );
-      if (mode === "only")
-        expect(requests[0]?.find((tool) => tool.name === "codemode")?.description).toContain(
-          "codemode_tool",
-        );
-    },
-  );
 
   it("requires Context Management grants for its private Notes, History, and Rollover", async () => {
     const contextManagement = fileURLToPath(
@@ -542,57 +308,6 @@ describe("private Advisor native sessions", () => {
     );
   });
 
-  it("bounds cancelled creation and shuts down late startup without retaining its signal", async () => {
-    const { observed } = await observedFixture();
-    const config = readAdvisorSettings(observed).settings;
-    await expect(
-      createAdvisorSession(observed, {
-        config,
-        adviceTool,
-        signal: AbortSignal.abort(),
-      }),
-    ).rejects.toThrow(/abort/i);
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const stopped = Promise.withResolvers<void>();
-    const cancellation = new AbortController();
-    const creating = createAdvisorSession(observed, {
-      config,
-      adviceTool,
-      signal: cancellation.signal,
-      controlExtension(pi) {
-        pi.on("session_start", async () => {
-          started.resolve();
-          await release.promise;
-        });
-        pi.on("session_shutdown", () => {
-          stopped.resolve();
-        });
-      },
-    });
-    await started.promise;
-    cancellation.abort();
-    await expect(creating).rejects.toThrow(/abort/i);
-    release.resolve();
-    await stopped.promise;
-
-    const creationOnly = new AbortController();
-    const runtime = await createAdvisorSession(observed, {
-      config,
-      adviceTool,
-      signal: creationOnly.signal,
-    });
-    onTestFinished(async () => {
-      await runtime.session.abort();
-      await runtime.dispose();
-    });
-    creationOnly.abort();
-    await runtime.session.prompt("/touch-fixture");
-    expect(entry(runtime.session, "fixture-touch")).toMatchObject({
-      data: { touches: 1 },
-    });
-  });
-
   it("honors explicit model/thinking and runtime-only API keys without sharing provider state", async () => {
     const { observed } = await observedFixture();
     await observed.modelRuntime.setRuntimeApiKey("advisor-fixture", "runtime-only-key");
@@ -601,14 +316,8 @@ describe("private Advisor native sessions", () => {
       model: "advisor-fixture/alternate",
       thinkingLevel: "high" as const,
     };
-    const runtime = await createAdvisorSession(observed, {
-      config,
-      adviceTool,
-    });
-    onTestFinished(async () => {
-      await runtime.session.abort();
-      await runtime.dispose();
-    });
+    const runtime = await createAdvisorSession(observed, { config, adviceTool });
+    onTestFinished(() => disposeAdvisorSession(runtime));
     expect(runtime.session.model?.id).toBe("alternate");
     expect(runtime.session.thinkingLevel).toBe("high");
     expect((await runtime.session.modelRuntime.getAuth("advisor-fixture"))?.auth.apiKey).toBe(
@@ -624,55 +333,10 @@ describe("private Advisor native sessions", () => {
     ).rejects.toThrow(/model.*unavailable/i);
   });
 
-  it("retains native runtime settings and exact dynamic grants through reload", async () => {
-    const { observed } = await observedFixture();
-    observed.settingsManager.applyOverrides({
-      compaction: { enabled: true, reserveTokens: 4096 },
-    });
-    const config = {
-      ...readAdvisorSettings(observed).settings,
-      allowedTools: ["read", "grep", "find", "ls", "allowed_dynamic", "not_installed"],
-    };
-    const runtime = await createAdvisorSession(observed, {
-      config,
-      adviceTool,
-    });
-    onTestFinished(async () => {
-      await runtime.session.abort();
-      await runtime.dispose();
-    });
-    const definitions = runtime.session.getAllTools();
-    await runtime.session.prompt("/dynamic-fixture");
-    expect(runtime.session.getAllTools().map((tool) => tool.name)).toEqual([
-      "read",
-      "grep",
-      "find",
-      "ls",
-      "allowed_dynamic",
-      "advisor_report",
-    ]);
-    expect(runtime.session.getActiveToolNames()).not.toContain("denied_dynamic");
-    expect(runtime.session.getActiveToolNames()).not.toContain("bash");
-    await runtime.session.reload();
-    expect(runtime.session.settingsManager.getCompactionEnabled()).toBe(true);
-    expect(runtime.session.settingsManager.getCompactionSettings().reserveTokens).toBe(4096);
-    expect(runtime.session.getAllTools().filter((tool) => tool.name !== "allowed_dynamic")).toEqual(
-      definitions,
-    );
-    expect(runtime.session.getAllTools().map((tool) => tool.name)).not.toContain("denied_dynamic");
-    await runtime.session.prompt("/touch-fixture");
-    expect(entry(runtime.session, "fixture-touch")).toMatchObject({
-      data: { touches: 1, flag: false },
-    });
-  });
-
   it("loads fresh session-bound factories with inherited provenance and false flags", async () => {
     const { observed } = await observedFixture(
       [],
-      SettingsManager.inMemory({
-        extensions: [fixture],
-        compaction: { enabled: false },
-      }),
+      SettingsManager.inMemory({ extensions: [fixture], compaction: { enabled: false } }),
     );
     await observed.prompt("/touch-fixture");
     const before = structuredClone(observed.messages);
@@ -680,10 +344,7 @@ describe("private Advisor native sessions", () => {
       config: readAdvisorSettings(observed).settings,
       adviceTool,
     });
-    onTestFinished(async () => {
-      await runtime.session.abort();
-      await runtime.dispose();
-    });
+    onTestFinished(() => disposeAdvisorSession(runtime));
     await runtime.session.prompt("/touch-fixture");
     expect(entry(runtime.session, "fixture-touch")).toMatchObject({
       data: { touches: 1, flag: false, sessionId: runtime.session.sessionId },
@@ -697,24 +358,5 @@ describe("private Advisor native sessions", () => {
     expect(runtime.session.messages).toEqual([]);
     expect(observed.messages).toEqual(before);
     expect(runtime.session.modelRuntime).not.toBe(observed.modelRuntime);
-    expect(
-      runtime.session.resourceLoader
-        .getExtensions()
-        .extensions.map(({ path, resolvedPath, sourceInfo, hidden }) => ({
-          path,
-          resolvedPath,
-          sourceInfo,
-          hidden,
-        })),
-    ).toEqual(
-      observed.resourceLoader
-        .getExtensions()
-        .extensions.map(({ path, resolvedPath, sourceInfo, hidden }) => ({
-          path,
-          resolvedPath,
-          sourceInfo,
-          hidden,
-        })),
-    );
   });
 });

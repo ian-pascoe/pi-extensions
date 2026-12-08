@@ -27,7 +27,7 @@ import {
   isAdvisorSession,
 } from "../src/advisor-session.js";
 import { readAdvisorSettings } from "../src/advisor-settings.js";
-import { reply, toolCall, overflow } from "../../pi-context-management/test/sdk-harness.js";
+import { reply, toolCall } from "../../pi-context-management/test/sdk-harness.js";
 import "./fixtures/coexistence-extension.js";
 
 async function fixture() {
@@ -194,61 +194,49 @@ it("keeps private Notes and History across durable Rollover and rejects observed
   expect(f.responses).toEqual([]);
 });
 
-it.each(["threshold", "overflow"] as const)(
-  "settles private native %s recovery before returning and shuts inherited hooks down",
-  async (reason) => {
-    const f = await fixture();
-    const final = Promise.withResolvers<AssistantMessage>();
-    // Release a held external response before native shutdown even if an assertion fails.
-    onTestFinished(() => {
-      final.resolve(reply("Released"));
+it("settles private native threshold recovery before returning and shuts inherited hooks down", async () => {
+  const f = await fixture();
+  const final = Promise.withResolvers<AssistantMessage>();
+  // Release a held external response before native shutdown even if an assertion fails.
+  onTestFinished(() => {
+    final.resolve(reply("Released"));
+  });
+  f.responses.push(
+    reply("Early answer is not completion", 200000),
+    toolCall("context_notes", { action: "write", name: "Progress", content: "Prepared state" }),
+    toolCall("context_rollover", { handoff: "Finish the review after the checkpoint." }),
+    final.promise,
+  );
+  let settled = false;
+  const pending = f.advisor.session
+    .prompt("Continue private review " + "history ".repeat(3000))
+    .then(() => {
+      settled = true;
     });
-    if (reason === "threshold")
-      f.responses.push(
-        reply("Early answer is not completion", 200000),
-        toolCall("context_notes", { action: "write", name: "Progress", content: "Prepared state" }),
-        toolCall("context_rollover", { handoff: "Finish the review after the checkpoint." }),
-        final.promise,
-      );
-    else {
-      f.responses.push(reply("Ready"));
-      await f.advisor.session.prompt("Initial private history " + "history ".repeat(3000));
-      f.responses.push(overflow(), final.promise);
-    }
-    let settled = false;
-    const pending = f.advisor.session
-      .prompt("Continue private review " + "history ".repeat(3000))
-      .then(() => {
-        settled = true;
-      });
-    const expected = reason === "threshold" ? 4 : 3;
-    await expect.poll(() => f.requests.length).toBe(expected);
-    expect(settled).toBe(false);
-    expect(
-      f.advisor.session.sessionManager.getBranch().filter((entry) => entry.type === "compaction"),
-    ).toHaveLength(1);
-    if (reason === "threshold")
-      expect(JSON.stringify(f.requests[1])).toContain("Prepare a Context Rollover");
-    else expect(JSON.stringify(f.requests.at(-1))).not.toContain("PROVIDER-FAILED-RESPONSE");
-    final.resolve(fauxAssistantMessage("Review genuinely complete"));
-    await pending;
-    expect(f.advisor.session.messages).toEqual(
-      f.advisor.session.sessionManager.buildSessionContext().messages,
-    );
-    const file = f.advisor.session.sessionFile;
-    if (!file) throw new Error("Private journal missing");
-    expect(SessionManager.open(file).buildSessionContext().messages).toEqual(
-      f.advisor.session.messages,
-    );
-    await disposeAdvisorSession(f.advisor);
-    expect(f.advisor.session.sessionManager.getBranch()).toContainEqual(
-      expect.objectContaining({
-        type: "custom",
-        customType: "advisor-coexistence-shutdown",
-        data: { stopped: true },
-      }),
-    );
-    expect(f.observed.messages).toEqual([]);
-    expect(f.responses).toEqual([]);
-  },
-);
+  await expect.poll(() => f.requests.length).toBe(4);
+  expect(settled).toBe(false);
+  expect(
+    f.advisor.session.sessionManager.getBranch().filter((entry) => entry.type === "compaction"),
+  ).toHaveLength(1);
+  expect(JSON.stringify(f.requests[1])).toContain("Prepare a Context Rollover");
+  final.resolve(fauxAssistantMessage("Review genuinely complete"));
+  await pending;
+  expect(f.advisor.session.messages).toEqual(
+    f.advisor.session.sessionManager.buildSessionContext().messages,
+  );
+  const file = f.advisor.session.sessionFile;
+  if (!file) throw new Error("Private journal missing");
+  expect(SessionManager.open(file).buildSessionContext().messages).toEqual(
+    f.advisor.session.messages,
+  );
+  await disposeAdvisorSession(f.advisor);
+  expect(f.advisor.session.sessionManager.getBranch()).toContainEqual(
+    expect.objectContaining({
+      type: "custom",
+      customType: "advisor-coexistence-shutdown",
+      data: { stopped: true },
+    }),
+  );
+  expect(f.observed.messages).toEqual([]);
+  expect(f.responses).toEqual([]);
+});

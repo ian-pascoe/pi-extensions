@@ -15,7 +15,6 @@ type TestEvent =
   | { readonly type: "agent_end" };
 type Handler = (event: TestEvent, context: ExtensionContext) => void;
 
-/** A stand-in for `ExtensionAPI` that records `on` handlers so a test can emit events. */
 class RecordingPi {
   private readonly handlers = new Map<string, Handler[]>();
   readonly pi: ExtensionAPI;
@@ -44,51 +43,39 @@ class RecordingPi {
   }
 }
 
-test("a raised steer is pending until settled, and listeners run once per transition", () => {
+test("raise/settle transitions notify once and abort pending or late watches", () => {
   let calls = 0;
   const unsubscribe = onQueuedSteer("steer-a", () => {
     calls += 1;
   });
-  expect(hasQueuedSteer("steer-a")).toBe(false);
+  const live = watchQueuedSteer("steer-a");
+  const disposed = watchQueuedSteer("steer-a");
+  disposed.dispose();
+
   raiseQueuedSteer("steer-a");
   raiseQueuedSteer("steer-a");
   expect(hasQueuedSteer("steer-a")).toBe(true);
   expect(calls).toBe(1);
-  settleQueuedSteers("steer-a");
-  expect(hasQueuedSteer("steer-a")).toBe(false);
-  raiseQueuedSteer("steer-a");
-  expect(calls).toBe(2);
+  expect(live.signal.aborted).toBe(true);
+  expect(disposed.signal.aborted).toBe(false);
+
+  const late = watchQueuedSteer("steer-a");
+  expect(late.signal.aborted).toBe(true);
+
+  live.dispose();
+  late.dispose();
   unsubscribe();
   settleQueuedSteers("steer-a");
+  expect(hasQueuedSteer("steer-a")).toBe(false);
 });
 
-test("a watch aborts when a steer is raised, and at once when one is already pending", () => {
-  const watch = watchQueuedSteer("steer-d");
-  expect(watch.signal.aborted).toBe(false);
-  raiseQueuedSteer("steer-d");
-  expect(watch.signal.aborted).toBe(true);
-  watch.dispose();
-
-  const late = watchQueuedSteer("steer-d");
-  expect(late.signal.aborted).toBe(true);
-  late.dispose();
-  settleQueuedSteers("steer-d");
-
-  const disposed = watchQueuedSteer("steer-d");
-  disposed.dispose();
-  raiseQueuedSteer("steer-d");
-  expect(disposed.signal.aborted).toBe(false);
-  settleQueuedSteers("steer-d");
-});
-
-test("tracking raises on user steers only and settles at turn start and run end", () => {
+test("tracking is idempotent, raises on steers only, and settles at turn_start and agent_end", () => {
   const recorder = new RecordingPi();
   trackQueuedSteers(recorder.pi);
   trackQueuedSteers(recorder.pi);
   expect(recorder.count()).toBe(3);
 
   recorder.emit({ type: "input", streamingBehavior: "followUp" }, "steer-e");
-  recorder.emit({ type: "input" }, "steer-e");
   expect(hasQueuedSteer("steer-e")).toBe(false);
 
   recorder.emit({ type: "input", streamingBehavior: "steer" }, "steer-e");

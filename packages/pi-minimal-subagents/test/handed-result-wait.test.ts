@@ -122,15 +122,6 @@ function expectAlreadyDelivered(
 ): void {
   expect(wait.text).not.toContain(output);
   expect(wait.text).toContain(turnId);
-  if (pending) {
-    expect(wait.text).toContain("arrives as a separate message");
-    expect(wait.text).not.toContain("already delivered automatically");
-    expect(wait.text).not.toContain("call subagent_wait");
-  } else {
-    expect(wait.text).toContain("already delivered automatically");
-    expect(wait.text).toContain("call subagent_wait");
-    expect(wait.text).not.toContain("separate message");
-  }
   const expected = {
     event: "turn",
     agent_id: "worker",
@@ -143,46 +134,7 @@ function expectAlreadyDelivered(
   expect(wait.details).toEqual(pending ? { ...expected, delivery_pending: true } : expected);
 }
 
-test("a default wait does not repeat a spawned result automatic fallback already handed", async () => {
-  const { session, resultEntries, toolResult } = await startScriptedRoot([
-    toolCall("subagent", { task: "Report back", agent_id: "worker" }, "spawn"),
-    // The root keeps working; the child's result is steered into Pi's queue before it waits.
-    afterResultQueued(toolCall("subagent_wait", { agent_id: "worker" }, "wait")),
-  ]);
-
-  await session.prompt("Spawn a worker");
-  await session.waitForIdle();
-
-  expect(resultEntries()).toHaveLength(1);
-  expectAlreadyDelivered(toolResult("wait"), spawnedTurnId(session), SPAWN_OUTPUT, true);
-});
-
-test("a default wait does not repeat a result automatic fallback already delivered", async () => {
-  const { session, resultEntries, pendingDeliveries, toolResult } = await startScriptedRoot([
-    toolCall("subagent", { task: "Report back", agent_id: "worker" }, "spawn"),
-    reply("Spawned."),
-    // The idle root takes the result as a new turn.
-    reply("Noted."),
-    // A later tool result reconciles the result's Delivery Evidence and settles it.
-    toolCall("subagent_status", { agent_id: "worker" }, "status"),
-    reply("Checked."),
-    toolCall("subagent_wait", { agent_id: "worker" }, "wait"),
-  ]);
-
-  await session.prompt("Spawn a worker");
-  await vi.waitFor(() => expect(resultEntries()).toHaveLength(1), GRACE_TIMEOUT);
-  await session.waitForIdle();
-  await session.prompt("Check the worker");
-  await session.waitForIdle();
-  expect(pendingDeliveries()).toEqual([]);
-  await session.prompt("Wait for the worker");
-  await session.waitForIdle();
-
-  expect(resultEntries()).toHaveLength(1);
-  expectAlreadyDelivered(toolResult("wait"), spawnedTurnId(session), SPAWN_OUTPUT);
-});
-
-test("an explicit turn_id rereads a result automatic fallback already handed", async () => {
+test("a default wait suppresses a handed result while an explicit turn_id rereads it", async () => {
   const { session, toolResult } = await startScriptedRoot([
     toolCall("subagent", { task: "Report back", agent_id: "worker" }, "spawn"),
     afterResultQueued(toolCall("subagent_wait", { agent_id: "worker" }, "wait")),

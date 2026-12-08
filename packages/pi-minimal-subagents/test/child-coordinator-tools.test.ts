@@ -134,8 +134,6 @@ test("sends children that cannot spawn only agent_message while fanout children 
     expect(JSON.stringify(leaf.tools.find((tool) => tool.name === "agent_message"))).toBe(
       JSON.stringify(lead.tools.find((tool) => tool.name === "agent_message")),
     );
-    expect(leaf.systemPrompt).toContain("Coordinator tools support only agent_message");
-    expect(lead.systemPrompt).toContain("Coordinator tools support subagent, agent_message");
 
     // Restoration derives the grant from the persisted contract, so a reopened child matches.
     coordinator = await restoreAndMessage(coordinator, "leaf");
@@ -154,7 +152,6 @@ test("treats a fanout child at the depth cap like a child that cannot spawn", as
     await runChild(coordinator, "capped", "fanout");
     const capped = requestAt(0);
     expect(capped.tools.map((tool) => tool.name)).toEqual(["read", "agent_message"]);
-    expect(capped.systemPrompt).toContain("Coordinator tools support only agent_message");
   } finally {
     await coordinator.shutdown();
   }

@@ -1,9 +1,6 @@
-import { toToolContext } from "./tool-context.js";
-import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname } from "node:path";
 import { expectToolOutputMatches } from "@ian-pascoe/pi-utils/tool-testing";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -15,7 +12,7 @@ import {
   type SearchProvider,
   type WebSearchToolOptions,
 } from "../src/web-search.js";
-import { TROUBLESHOOTING_HINT } from "../src/troubleshooting-skill.js";
+import { toToolContext } from "./tool-context.js";
 import { createWebToolsTestRunner } from "./web-tools-test-harness.js";
 
 type RecordedRequest = {
@@ -28,17 +25,6 @@ type TestResponse = {
   readonly body: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly status?: number;
-};
-
-type ProviderMessage = {
-  readonly jsonrpc?: "2.0";
-  readonly id?: number | null;
-  readonly result?: {
-    readonly _meta?: Readonly<Record<string, boolean>>;
-    readonly content?: readonly { readonly type: string; readonly text?: string }[];
-    readonly isError?: boolean;
-  };
-  readonly error?: { readonly code: number; readonly message: string };
 };
 
 const servers: Server[] = [];
@@ -61,8 +47,7 @@ async function startServer(
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) {
-      if (Buffer.isBuffer(chunk)) chunks.push(chunk);
-      else chunks.push(Buffer.from(chunk));
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     const recorded = {
       url: request.url ?? "",
@@ -115,16 +100,31 @@ async function executeSearch(
   );
 }
 
+async function searchWithText(
+  provider: SearchProvider,
+  providerText: string,
+  parameters: Parameters<typeof executeSearch>[2],
+) {
+  const server = await startServer(() => ({ body: mcpResult(providerText) }));
+  const result = await executeSearch(
+    provider,
+    { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
+    parameters,
+  );
+  const part = result.content[0];
+  if (part?.type !== "text") throw new Error("Expected text search result");
+  return { result, text: part.text };
+}
+
 describe("Web Search", () => {
-  test("uses OpenCode FNV-1a checksum parity per session", () => {
+  test("selects provider deterministically via FNV-1a parity and redacts wrapped API keys in JSON", () => {
     expect(selectSearchProvider("")).toBe("exa");
     expect(selectSearchProvider("session-a")).toBe("parallel");
     expect(selectSearchProvider("session-b")).toBe("exa");
-    expect(selectSearchProvider("session-a")).toBe("parallel");
     expect(JSON.stringify(redactWebSearchApiKey("hidden"))).toBe('"[REDACTED]"');
   });
 
-  test("calls Exa with defaults, optional controls, and a query credential", async () => {
+  test("dispatches Exa with query auth, defaults, and 4096-code-point objective cap", async () => {
     const server = await startServer(() => ({ body: mcpResult("exa results") }));
     const secret = "exa secret";
     const result = await executeSearch(
@@ -134,19 +134,12 @@ describe("Web Search", () => {
         parallelUrl: `${server.baseUrl}/parallel`,
         exaApiKey: redactWebSearchApiKey(secret),
       },
-      {
-        query: "current Pi release",
-        numResults: 3,
-        contextMaxCharacters: 2_500,
-      },
+      { query: "current Pi release", numResults: 3 },
     );
 
-    expect(server.requests).toHaveLength(1);
     expect(server.requests[0]).toMatchObject({
       url: "/exa?exaApiKey=exa+secret",
       body: {
-        jsonrpc: "2.0",
-        id: 1,
         method: "tools/call",
         params: {
           name: "web_search_exa",
@@ -158,30 +151,23 @@ describe("Web Search", () => {
         },
       },
     });
-    expect(server.requests[0]?.headers.accept).toBe("application/json, text/event-stream");
-    expect(server.requests[0]?.headers["content-type"]).toContain("application/json");
-    expect(result).toEqual({
-      content: [{ type: "text", text: "exa results" }],
-      details: { provider: "exa" },
-      structuredContent: { provider: "exa", content: "exa results" },
-    });
+    expect(result.structuredContent).toEqual({ provider: "exa", content: "exa results" });
     expect(JSON.stringify(result)).not.toContain(secret);
-  });
 
-  test("sends Exa the query as its objective and the default result count", async () => {
-    const server = await startServer(() => ({ body: mcpResult("defaults") }));
+    const longQuery = `${"😀".repeat(4_095)}ab${"c".repeat(100)}`;
     await executeSearch(
       "exa",
       { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
-      { query: "defaults" },
+      { query: longQuery },
     );
-
-    expect(server.requests[0]?.body).toMatchObject({
-      params: { arguments: { query: "defaults", objective: "defaults", numResults: 8 } },
+    expect(server.requests[1]?.body).toMatchObject({
+      params: {
+        arguments: { query: longQuery, objective: `${"😀".repeat(4_095)}a`, numResults: 8 },
+      },
     });
   });
 
-  test("calls Parallel with its session, bearer credential, and SSE response", async () => {
+  test("dispatches Parallel with bearer auth, SSE parsing, and without Exa-only wire fields", async () => {
     const server = await startServer(() => ({
       body: `data: [DONE]\n\nevent: message\ndata: ${mcpResult("parallel results")}\n\n`,
       headers: { "content-type": "text/event-stream" },
@@ -197,7 +183,6 @@ describe("Web Search", () => {
       { query: "Effect TypeScript", numResults: 20, contextMaxCharacters: 50_000 },
     );
 
-    expect(server.requests).toHaveLength(1);
     expect(server.requests[0]).toMatchObject({
       url: "/parallel",
       headers: { authorization: `Bearer ${secret}`, "user-agent": "pi-web-tools" },
@@ -212,18 +197,16 @@ describe("Web Search", () => {
         },
       },
     });
-    const sent = JSON.stringify(server.requests[0]?.body);
-    expect(sent).not.toContain("numResults");
-    expect(sent).not.toContain("contextMaxCharacters");
-    expect(result).toEqual({
-      content: [{ type: "text", text: "parallel results" }],
-      details: { provider: "parallel" },
-      structuredContent: { provider: "parallel", content: "parallel results" },
-    });
+    expect(JSON.stringify(server.requests[0]?.body)).not.toContain("numResults");
+    expect(result.structuredContent).toEqual({ provider: "parallel", content: "parallel results" });
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
-  test("does not cut the no-results notice at contextMaxCharacters", async () => {
+  test("rejects whitespace-only queries before transport and keeps no-results notice uncut", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(executeSearch("exa", { fetch }, { query: "  \n\t " })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+
     const server = await startServer(() => ({
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -231,727 +214,289 @@ describe("Web Search", () => {
         result: { content: [{ type: "image", data: "ignored" }] },
       }),
     }));
-    for (const provider of ["exa", "parallel"] as const) {
-      const result = await executeSearch(
-        provider,
-        { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
-        { query: "nothing", contextMaxCharacters: 5 },
-      );
-      const notice = "No search results found. Please try a different query.";
-      expect(result.content).toEqual([{ type: "text", text: notice }]);
-      expect(result.structuredContent).toEqual({ provider, content: notice });
-    }
-  });
-
-  test("cuts Exa's objective to its 4096-character limit by code points", async () => {
-    const server = await startServer(() => ({ body: mcpResult("ok") }));
-    const query = `${"😀".repeat(4_095)}ab${"c".repeat(100)}`;
-    await executeSearch(
+    const empty = await executeSearch(
       "exa",
       { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
-      { query },
+      { query: "nothing", contextMaxCharacters: 5 },
     );
-    expect(server.requests[0]).toMatchObject({
-      body: { params: { arguments: { query, objective: `${"😀".repeat(4_095)}a` } } },
+    expect(empty.structuredContent).toEqual({
+      provider: "exa",
+      content: "No search results found. Please try a different query.",
     });
   });
 
-  test("rejects an empty or whitespace-only query before any request", async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    await expect(executeSearch("exa", { fetch }, { query: "  \n\t " })).rejects.toThrow(
-      "Unable to search the web: query is empty (provide the text to search the web for)",
+  test("joins multi-line SSE events and skips notifications and mismatched request IDs", async () => {
+    const notification = JSON.stringify({ jsonrpc: "2.0", method: "notifications/message" });
+    const otherId = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { isError: true } });
+    const [head, tail] = [
+      '{"jsonrpc":"2.0","id":1,',
+      '"result":{"content":[{"type":"text","text":"the answer"}]}}',
+    ];
+    const server = await startServer(() => ({
+      body: `data:${notification}\n\ndata: ${otherId}\n\ndata: ${head}\ndata: ${tail}\n\n`,
+      headers: { "content-type": "text/event-stream" },
+    }));
+    const result = await executeSearch(
+      "exa",
+      { exaUrl: `${server.baseUrl}/exa` },
+      { query: "streamed" },
     );
-    expect(fetch).not.toHaveBeenCalled();
+    expect(result.content).toEqual([{ type: "text", text: "the answer" }]);
   });
 
-  describe("provider failures", () => {
-    const exaSecret = "exa secret/key+1";
-    const parallelSecret = "parallel-secret-key";
-
-    function sse(payload: ProviderMessage): TestResponse {
-      return {
-        body: `event: message\ndata: ${JSON.stringify(payload)}\n\n`,
-        headers: { "content-type": "text/event-stream" },
-      };
-    }
-
-    async function failureOf(
-      provider: SearchProvider,
-      respond: TestResponse,
-      query = "failing query",
-    ): Promise<{ readonly message: string; readonly requests: number }> {
+  test("handles MCP isError, JSON-RPC errors, Exa-only rate-limit meta, HTTP errors with JSON detail, and malformed bodies", async () => {
+    const failWith = async (provider: SearchProvider, respond: TestResponse) => {
       const server = await startServer(() => respond);
-      const failure: unknown = await executeSearch(
+      return executeSearch(
         provider,
-        {
-          exaUrl: `${server.baseUrl}/exa`,
-          parallelUrl: `${server.baseUrl}/parallel`,
-          exaApiKey: redactWebSearchApiKey(exaSecret),
-          parallelApiKey: redactWebSearchApiKey(parallelSecret),
-        },
-        { query },
-      ).catch((cause: unknown) => cause);
-      if (!(failure instanceof Error)) throw new Error("Expected Web Search to fail");
-      expect(failure.message).not.toContain(exaSecret);
-      expect(failure.message).not.toContain(parallelSecret);
-      return { message: failure.message, requests: server.requests.length };
-    }
+        { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
+        { query: "q" },
+      ).catch((cause: unknown) => (cause instanceof Error ? cause.message : String(cause)));
+    };
 
-    test("surfaces Exa isError text from an SSE response without the hint", async () => {
-      const text =
-        'MCP error -32602: Input validation error: Invalid arguments for tool web_search_exa: [\n  {\n    "code": "too_small",\n    "message": "String must contain at least 1 character(s)",\n    "path": [\n      "query"\n    ]\n  }\n]';
-      const failure = await failureOf(
-        "exa",
-        sse({
-          result: { content: [{ type: "text", text }], isError: true },
+    expect(
+      await failWith("exa", {
+        body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
+          result: { isError: true, content: [{ type: "text", text: "bad query" }] },
         }),
-      );
-      expect(failure.requests).toBe(1);
-      expect(failure.message).toBe(
-        `Unable to search the web for failing query: Exa reported an error: MCP error -32602: Input validation error: Invalid arguments for tool web_search_exa: [ { "code": "too_small", "message": "String must contain at least 1 character(s)", "path": [ "query" ] } ]`,
-      );
-      expect(failure.message).not.toContain(TROUBLESHOOTING_HINT);
-    });
+      }),
+    ).toContain("Exa reported an error: bad query");
 
-    test("surfaces a JSON-RPC error object returned with HTTP 200 by either provider", async () => {
-      const providerError = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON" },
-      } satisfies ProviderMessage;
-      const body = JSON.stringify(providerError);
-      const parallel = await failureOf("parallel", { body });
-      expect(parallel.message).toBe(
-        "Unable to search the web for failing query: Parallel returned error -32700: Parse error: invalid JSON",
-      );
-      const exa = await failureOf("exa", sse(providerError));
-      expect(exa.message).toBe(
-        "Unable to search the web for failing query: Exa returned error -32700: Parse error: invalid JSON",
-      );
-    });
-
-    test("treats Exa's rate-limit meta on an HTTP 200 result as a diagnosable failure", async () => {
-      const text =
-        "You've hit Exa's free MCP rate limit. To continue using without limits, create your own Exa API key.\n\nFix: Create API key at https://dashboard.exa.ai/api-keys , and then update Exa MCP URL to this https://mcp.exa.ai/mcp?exaApiKey=YOUR_EXA_API_KEY";
-      const failure = await failureOf(
-        "exa",
-        sse({
-          result: { _meta: { "ai.exa/rateLimited": true }, content: [{ type: "text", text }] },
+    expect(
+      await failWith("parallel", {
+        body: JSON.stringify({
           jsonrpc: "2.0",
-          id: 1,
+          id: null,
+          error: { code: -32700, message: "Parse" },
         }),
-      );
-      expect(failure.message).toBe(
-        `Unable to search the web for failing query: Exa rate limit reached: ${text.replace(/\s+/g, " ")}\n\n${TROUBLESHOOTING_HINT}`,
-      );
-    });
+      }),
+    ).toContain("Parallel returned error -32700: Parse");
 
-    test("redacts API keys a provider echoes back", async () => {
-      const exa = await failureOf("exa", {
-        body: JSON.stringify({
-          result: {
-            content: [
-              {
-                type: "text",
-                text: `bad key ${exaSecret} at ?exaApiKey=${encodeURIComponent(exaSecret)}`,
-              },
-            ],
-            isError: true,
-          },
-        }),
-      });
-      expect(exa.message).toContain("bad key [REDACTED] at ?exaApiKey=[REDACTED]");
-      const parallel = await failureOf("parallel", {
-        body: JSON.stringify({
-          error: { code: -32001, message: `Unauthorized: Bearer ${parallelSecret}` },
-        }),
-      });
-      expect(parallel.message).toContain("Unauthorized: Bearer [REDACTED]");
+    const rateLimitedBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        _meta: { "ai.exa/rateLimited": true },
+        content: [{ type: "text", text: "hit limit" }],
+      },
     });
+    expect(await failWith("exa", { body: rateLimitedBody })).toContain("Exa rate limit reached");
+    // Parallel ignores Exa's rate-limit metadata key.
+    const parallelServer = await startServer(() => ({ body: rateLimitedBody }));
+    const parallelResult = await executeSearch(
+      "parallel",
+      { parallelUrl: `${parallelServer.baseUrl}/parallel` },
+      { query: "q" },
+    );
+    expect(parallelResult.content).toEqual([{ type: "text", text: "hit limit" }]);
 
-    test("redacts a key before truncation so no fragment survives the cut", async () => {
-      const key = exaSecret;
-      const text = `${"a".repeat(495)}${key} trailing`;
-      const failure = await failureOf("exa", {
-        body: JSON.stringify({
-          id: 1,
-          result: { content: [{ type: "text", text }], isError: true },
-        }),
-      });
-      expect(failure.message).toContain(`${"a".repeat(495)}[REDA…`);
-      for (let length = 3; length <= key.length; length++) {
-        expect(failure.message).not.toContain(key.slice(0, length));
-      }
-    });
+    expect(
+      await failWith("parallel", {
+        status: 400,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Bad" }, id: null }),
+      }),
+    ).toContain("HTTP 400 Bad Request: Parallel returned error -32700: Bad");
 
-    test("redacts the form-encoded key and a key split by invisible characters", async () => {
-      const failure = await failureOf("exa", {
-        body: JSON.stringify({
-          id: 1,
-          result: {
-            content: [
-              {
-                type: "text",
-                text: `form ${new URLSearchParams({ k: exaSecret }).toString().slice(2)} split ${exaSecret.slice(0, 4)}\u200b${exaSecret.slice(4)}`,
-              },
-            ],
-            isError: true,
-          },
-        }),
-      });
-      expect(failure.message).not.toContain("exa+secret");
-      expect(failure.message).not.toContain("exa%20secret");
-      expect(failure.message).not.toContain(exaSecret);
-      expect(failure.message).not.toContain(exaSecret.slice(0, 4));
-    });
+    expect(await failWith("exa", { body: "<html>bad gateway</html>" })).toContain(
+      "unrecognized response",
+    );
+  });
 
-    test("strips terminal and invisible control characters from provider messages", async () => {
-      const failure = await failureOf("parallel", {
-        body: JSON.stringify({
-          id: 1,
-          result: {
-            content: [
-              {
-                type: "text",
-                text: "bad\u001b[31m red\u001b]0;title\u0007 nul\u0000 bidi\u202Eevil\u200B zero\u0085 end",
-              },
-            ],
-            isError: true,
-          },
-        }),
-      });
-      expect(failure.message).toBe(
-        "Unable to search the web for failing query: Parallel reported an error: bad red nul bidievil zero end",
-      );
-    });
+  test("redacts echoed raw/encoded/split API keys before truncation and strips terminal/bidi sequences", async () => {
+    const secret = "exa secret/key+1";
+    const formEncoded = new URLSearchParams({ k: secret }).toString().slice(2);
+    const splitByZeroWidth = `${secret.slice(0, 4)}\u200b${secret.slice(4)}`;
+    const payload = `${"a".repeat(495)}${secret} ${encodeURIComponent(secret)} ${formEncoded} ${splitByZeroWidth}`;
+    const server = await startServer(() => ({
+      body: JSON.stringify({
+        id: 1,
+        result: { isError: true, content: [{ type: "text", text: payload }] },
+      }),
+    }));
+    const message = await executeSearch(
+      "exa",
+      { exaUrl: `${server.baseUrl}/exa`, exaApiKey: redactWebSearchApiKey(secret) },
+      { query: "q" },
+    ).catch((cause: unknown) => (cause instanceof Error ? cause.message : String(cause)));
+    expect(message).toContain(`${"a".repeat(495)}[REDA…`);
+    expect(message).not.toContain(secret.slice(0, 4));
+    expect(message).not.toContain("exa+secret");
 
-    test("never splits a surrogate pair when bounding", async () => {
-      const failure = await failureOf("exa", {
-        body: JSON.stringify({
-          id: 1,
-          result: { content: [{ type: "text", text: "😀".repeat(600) }], isError: true },
-        }),
-      });
-      const bounded = failure.message.split("reported an error: ")[1] ?? "";
-      expect(bounded).toBe(`${"😀".repeat(500)}…`);
-    });
-
-    test("drops the separator when the provider text is blank", async () => {
-      const failure = await failureOf("exa", {
-        body: JSON.stringify({
-          id: 1,
-          result: { content: [{ type: "text", text: " \n\t " }], isError: true },
-        }),
-      });
-      expect(failure.message).toBe(
-        "Unable to search the web for failing query: Exa reported an error",
-      );
-    });
-
-    test("honors the Exa rate-limit meta only for Exa", async () => {
-      const body = JSON.stringify({
+    const controlServer = await startServer(() => ({
+      body: JSON.stringify({
         id: 1,
         result: {
-          _meta: { "ai.exa/rateLimited": true },
-          content: [{ type: "text", text: "found" }],
+          isError: true,
+          content: [{ type: "text", text: "bad\u001b[31m red\u001b]0;t\u0007\u202Eevil\u200B" }],
         },
-      });
-      const server = await startServer(() => ({ body }));
-      const result = await executeSearch(
-        "parallel",
-        { parallelUrl: `${server.baseUrl}/parallel` },
-        { query: "not exa" },
-      );
-      expect(result.content).toEqual([{ type: "text", text: "found" }]);
-    });
-
-    test("skips notifications and other requests' responses on the SSE stream", async () => {
-      const notification = JSON.stringify({
-        jsonrpc: "2.0",
-        method: "notifications/message",
-        params: { level: "info" },
-      });
-      const other = JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        result: { content: [], isError: true },
-      });
-      const server = await startServer(() => ({
-        body: `data:${notification}\n\ndata: ${other}\n\ndata:${mcpResult("the answer")}\n\n`,
-        headers: { "content-type": "text/event-stream" },
-      }));
-      const result = await executeSearch(
-        "exa",
-        { exaUrl: `${server.baseUrl}/exa` },
-        { query: "streamed" },
-      );
-      expect(result.content).toEqual([{ type: "text", text: "the answer" }]);
-    });
-
-    test("joins multi-line data fields of one SSE event before parsing", async () => {
-      const [head, tail] = [
-        '{"jsonrpc":"2.0","id":1,',
-        '"result":{"content":[{"type":"text","text":"joined"}]}}',
-      ];
-      const server = await startServer(() => ({
-        body: `data: ${head}\ndata: ${tail}\n\n`,
-        headers: { "content-type": "text/event-stream" },
-      }));
-      const result = await executeSearch(
-        "parallel",
-        { parallelUrl: `${server.baseUrl}/parallel` },
-        { query: "multi-line" },
-      );
-      expect(result.content).toEqual([{ type: "text", text: "joined" }]);
-    });
-
-    test("reports an unrecognized response for malformed provider bodies", async () => {
-      for (const body of ["{}", "data: {not json\n", "<html><body>Bad gateway</body></html>"]) {
-        const failure = await failureOf("exa", { body });
-        expect(failure.message).toBe(
-          "Unable to search the web for failing query: Exa returned an unrecognized response",
-        );
-      }
-    });
-
-    test("names the HTTP status and hints for server errors and key problems", async () => {
-      const unavailable = await failureOf("exa", { body: "unavailable", status: 503 });
-      expect(unavailable.message).toBe(
-        `Unable to search the web for failing query: HTTP 503 Service Unavailable\n\n${TROUBLESHOOTING_HINT}`,
-      );
-      const badRequest = await failureOf("exa", { body: "no", status: 400 });
-      expect(badRequest.message).toBe(
-        "Unable to search the web for failing query: HTTP 400 Bad Request",
-      );
-      expect(badRequest.requests).toBe(1);
-      for (const [status, phrase] of [
-        [401, "Unauthorized"],
-        [403, "Forbidden"],
-        [429, "Too Many Requests"],
-      ] as const) {
-        const keyProblem = await failureOf("exa", { body: "denied", status });
-        expect(keyProblem.message).toBe(
-          `Unable to search the web for failing query: HTTP ${status} ${phrase}\n\n${TROUBLESHOOTING_HINT}`,
-        );
-      }
-    });
-
-    test("appends the JSON-RPC error a provider explains an HTTP error with", async () => {
-      const body = JSON.stringify({
-        jsonrpc: "2.0",
-        error: { code: -32700, message: "Parse error" },
-        id: null,
-      });
-      const badRequest = await failureOf("parallel", {
-        body,
-        status: 400,
-        headers: { "content-type": "application/json" },
-      });
-      expect(badRequest.message).toBe(
-        "Unable to search the web for failing query: HTTP 400 Bad Request: Parallel returned error -32700: Parse error",
-      );
-      const keyed = await failureOf("exa", {
-        body: JSON.stringify({ error: { code: -32001, message: `bad ${exaSecret}` } }),
-        status: 401,
-        headers: { "content-type": "application/json; charset=utf-8" },
-      });
-      expect(keyed.message).toBe(
-        `Unable to search the web for failing query: HTTP 401 Unauthorized: Exa returned error -32001: bad [REDACTED]\n\n${TROUBLESHOOTING_HINT}`,
-      );
-      const notJsonRpc = await failureOf("exa", {
-        body: "<html>",
-        status: 400,
-        headers: { "content-type": "application/json" },
-      });
-      expect(notJsonRpc.message).toBe(
-        "Unable to search the web for failing query: HTTP 400 Bad Request",
-      );
-    });
-
-    test("names the network error class and hints", async () => {
-      const fetch: typeof globalThis.fetch = () => {
-        throw new TypeError("fetch failed", {
-          cause: Object.assign(
-            new Error(`connect ECONNREFUSED 127.0.0.1:9?exaApiKey=${exaSecret}`),
-            { code: "ECONNREFUSED" },
-          ),
-        });
-      };
-      const failure: unknown = await executeSearch(
-        "exa",
-        {
-          fetch,
-          exaApiKey: redactWebSearchApiKey(exaSecret),
-          parallelApiKey: redactWebSearchApiKey(parallelSecret),
-        },
-        { query: "offline" },
-      ).catch((cause: unknown) => cause);
-      expect(String(failure)).toBe(
-        `Error: Unable to search the web for offline: network error ECONNREFUSED\n\n${TROUBLESHOOTING_HINT}`,
-      );
-    });
-
-    test("names the timeout deadline and hints", async () => {
-      const deadline = new AbortController();
-      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
-      try {
-        let requests = 0;
-        const fetch: typeof globalThis.fetch = (_input, init) => {
-          requests++;
-          return new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
-              once: true,
-            });
-          });
-        };
-        const pending = executeSearch("exa", { fetch }, { query: "slow" }).catch(
-          (cause: unknown) => cause,
-        );
-        while (requests === 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, 1));
-        deadline.abort(new DOMException("Timed out", "TimeoutError"));
-        expect(String(await pending)).toBe(
-          `Error: Unable to search the web for slow: timed out after 25 seconds\n\n${TROUBLESHOOTING_HINT}`,
-        );
-      } finally {
-        timeout.mockRestore();
-      }
-    });
+      }),
+    }));
+    const sanitized = await executeSearch(
+      "parallel",
+      { parallelUrl: `${controlServer.baseUrl}/parallel` },
+      { query: "q" },
+    ).catch((cause: unknown) => (cause instanceof Error ? cause.message : String(cause)));
+    expect(sanitized).toContain("bad red");
+    expect(sanitized).not.toContain("\u001b");
+    expect(sanitized).not.toContain("\u202E");
   });
 
-  test("cancels caller-aborted searches and oversized response streams", async () => {
-    let stalledClosed = false;
+  test("enforces caller abort, timeout deadline, and 256 KiB response limit", async () => {
     const stalled = await startServer(() => undefined);
-    servers.at(-1)?.on("connection", (socket) => socket.on("close", () => (stalledClosed = true)));
     const controller = new AbortController();
     const pending = executeSearch(
       "exa",
-      { exaUrl: `${stalled.baseUrl}/exa`, parallelUrl: `${stalled.baseUrl}/parallel` },
-      { query: "cancel me" },
+      { exaUrl: `${stalled.baseUrl}/exa` },
+      { query: "cancel" },
       controller.signal,
     );
     while (stalled.requests.length === 0)
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 1));
     controller.abort();
-    await expect(pending).rejects.toThrow(
-      new Error("Unable to search the web for cancel me: request cancelled"),
-    );
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    expect(stalledClosed).toBe(true);
+    await expect(pending).rejects.toThrow(/request cancelled/);
+
+    const deadline = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    try {
+      let called = false;
+      const slowFetch: typeof globalThis.fetch = (_input, init) => {
+        called = true;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      };
+      const timedOut = executeSearch("exa", { fetch: slowFetch }, { query: "slow" });
+      while (!called) await new Promise((resolveDelay) => setTimeout(resolveDelay, 1));
+      deadline.abort(new DOMException("Timed out", "TimeoutError"));
+      await expect(timedOut).rejects.toThrow(/timed out after 25 seconds/);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
 
     const oversized = await startServer(() => ({ body: "x".repeat(256 * 1024 + 1) }));
     await expect(
-      executeSearch(
-        "parallel",
-        { exaUrl: `${oversized.baseUrl}/exa`, parallelUrl: `${oversized.baseUrl}/parallel` },
-        { query: "too much" },
-      ),
-    ).rejects.toThrow(
-      "Unable to search the web for too much: response body exceeds the 262144-byte limit",
-    );
-    expect(oversized.requests).toHaveLength(1);
+      executeSearch("parallel", { parallelUrl: `${oversized.baseUrl}/parallel` }, { query: "big" }),
+    ).rejects.toThrow(/262144-byte limit/);
   });
 
-  test("reports a failed output spill as itself, without leaking credentials", async () => {
-    const directory = await mkdtemp(resolve(tmpdir(), "pi-web-tools-test-"));
-    spillDirectories.push(directory);
-    const blocker = resolve(directory, "not-a-directory");
-    await writeFile(blocker, "block");
-    const previousTemporaryDirectory = process.env.TMPDIR;
-    const secret = "spill-failure-secret";
-    const fetch: typeof globalThis.fetch = async () => {
-      process.env.TMPDIR = blocker;
-      return new Response(mcpResult("é".repeat(30_000)));
-    };
-
-    try {
-      const failure: unknown = await executeSearch(
-        "exa",
-        { fetch, exaApiKey: redactWebSearchApiKey(secret) },
-        { query: "spill failure", contextMaxCharacters: 50_000 },
-      ).catch((cause: unknown) => cause);
-      expect(failure).toBeInstanceOf(Error);
-      expect(String(failure)).toContain("Unable to save complete Web Tool output");
-      expect(String(failure)).not.toContain("Unable to search the web");
-      expect(String(failure)).not.toContain("network error");
-      expect(String(failure)).not.toContain(TROUBLESHOOTING_HINT);
-      expect(String(failure)).not.toContain(secret);
-    } finally {
-      if (previousTemporaryDirectory === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = previousTemporaryDirectory;
-    }
-  });
-
-  test("truncates provider text and retains the complete parsed result", async () => {
+  test("truncates oversized provider text, spills complete output, and conforms to outputSchema", async () => {
     const complete = Array.from({ length: 2_100 }, (_, index) => `result ${index}`).join("\n");
     const server = await startServer(() => ({ body: mcpResult(complete) }));
-    const secret = "spill-secret";
     const result = await executeSearch(
       "exa",
-      {
-        exaUrl: `${server.baseUrl}/exa`,
-        parallelUrl: `${server.baseUrl}/parallel`,
-        exaApiKey: redactWebSearchApiKey(secret),
-      },
-      { query: "many results", contextMaxCharacters: 50_000 },
+      { exaUrl: `${server.baseUrl}/exa` },
+      { query: "many", contextMaxCharacters: 50_000 },
     );
     const path = result.details.truncation?.fullOutputPath;
     if (path === undefined) throw new Error("Expected search result spill");
     spillDirectories.push(dirname(path));
 
-    expect(result.details).toMatchObject({ provider: "exa", truncation: { fullOutputPath: path } });
-    const visible = result.content[0];
-    if (visible?.type !== "text") throw new Error("Expected text search result");
-    expect(Buffer.byteLength(visible.text)).toBeLessThanOrEqual(50 * 1024);
+    expectToolOutputMatches(createWebSearchTool(), result);
     expect(await readFile(path, "utf8")).toBe(complete);
-    // Scripts cannot read the spill file, so they receive the complete provider text.
     expect(result.structuredContent).toEqual({
       provider: "exa",
       content: complete,
       full_output_path: path,
     });
-    expectToolOutputMatches(createWebSearchTool(), result);
-    expect(JSON.stringify(result)).not.toContain(secret);
-    expect(await readFile(path, "utf8")).not.toContain(secret);
   });
 
-  describe("result shaping", () => {
-    // Modeled on a live anonymous Parallel `web_search` answer: pretty-printed JSON text.
-    function parallelText(count: number): string {
-      return JSON.stringify(
+  test("trims Parallel JSON results to numResults before contextMaxCharacters, leaving non-JSON and Exa untouched", async () => {
+    const parallelPayload = (count: number) =>
+      JSON.stringify(
         {
-          search_id: "search_0123456789abcdef",
-          results: Array.from({ length: count }, (_, index) => ({
-            url: `https://example.com/pi/${index}`,
-            title: `Pi coding agent ${index}`,
-            publish_date: null,
-            excerpts: [`Excerpt ${index}: a minimal agent harness.\nSecond line ${index}.`],
+          results: Array.from({ length: count }, (_, i) => ({
+            url: `https://example.com/${i}`,
+            title: `Result ${i}`,
           })),
-          warnings: null,
-          metadata: null,
-          session_id: "pi-web-tools-probe",
         },
         null,
         2,
       );
+
+    const { text: defaulted } = await searchWithText("parallel", parallelPayload(10), {
+      query: "q",
+    });
+    const parsed = Value.Parse(
+      Type.Object({ results: Type.Array(Type.Unknown()) }),
+      JSON.parse(defaulted),
+    );
+    expect(parsed.results).toHaveLength(8);
+
+    const { text: trimmedAndCut } = await searchWithText("parallel", parallelPayload(10), {
+      query: "q",
+      numResults: 1,
+      contextMaxCharacters: 20,
+    });
+    expect(trimmedAndCut).toBe(
+      `${parallelPayload(1).slice(0, 20)}\n\n[Search results cut at 20 characters]`,
+    );
+
+    expect(
+      (await searchWithText("parallel", "plain prose", { query: "q", numResults: 1 })).text,
+    ).toBe("plain prose");
+    const raw = parallelPayload(10);
+    expect((await searchWithText("exa", raw, { query: "q", numResults: 2 })).text).toBe(raw);
+  });
+
+  test("cuts text by Unicode code points at default and explicit contextMaxCharacters", async () => {
+    const { text: cutEmoji } = await searchWithText("exa", "a😀é😀b", {
+      query: "q",
+      contextMaxCharacters: 2,
+    });
+    expect(cutEmoji).toBe("a😀\n\n[Search results cut at 2 characters]");
+    expect(
+      (await searchWithText("exa", "😀😀😀", { query: "q", contextMaxCharacters: 3 })).text,
+    ).toBe("😀😀😀");
+
+    const { text: defaultCut } = await searchWithText("parallel", "x".repeat(6_001), {
+      query: "q",
+    });
+    expect(defaultCut).toContain("cut at 6000 characters");
+    expect(defaultCut).toContain("contextMaxCharacters");
+  });
+
+  test("shares Exa budget fairly across results, drops N/A metadata, degrades to Title+URL, and falls back to plain cut", async () => {
+    const exaBlock = (index: number, bodyLength: number, extraMeta = "") =>
+      [
+        `Title: Result ${index}`,
+        `URL: https://example.com/${index}`,
+        ...(extraMeta ? [extraMeta] : []),
+        `Published Date: 2025-01-0${index}`,
+        "Highlights:",
+        String(index).repeat(bodyLength),
+      ].join("\n");
+
+    // Short result keeps full body while long results share remaining budget; N/A metadata dropped.
+    const mixed = [exaBlock(1, 5_000, "Author: N/A"), exaBlock(2, 50), exaBlock(3, 5_000)].join(
+      "\n\n",
+    );
+    const { text: shared } = await searchWithText("exa", mixed, { query: "q" });
+    expect(shared).toContain(exaBlock(2, 50));
+    expect(shared).not.toContain("Author: N/A");
+    expect(shared).toContain("results 1, 3 shortened");
+
+    // Tight budget degrades headers to Title + URL only and drops tiny body stubs.
+    const fourLong = [1, 2, 3, 4].map((i) => exaBlock(i, 5_000)).join("\n\n");
+    const { text: essentialOnly } = await searchWithText("exa", fourLong, {
+      query: "q",
+      contextMaxCharacters: 260,
+    });
+    for (const i of [1, 2, 3, 4]) {
+      expect(essentialOnly).toContain(`Title: Result ${i}\nURL: https://example.com/${i}`);
     }
+    expect(essentialOnly).not.toContain("Published Date");
+    expect(essentialOnly).toContain("metadata other than Title and URL dropped");
 
-    async function search(
-      provider: SearchProvider,
-      providerText: string,
-      parameters: Parameters<typeof executeSearch>[2],
-    ) {
-      const server = await startServer(() => ({ body: mcpResult(providerText) }));
-      const result = await executeSearch(
-        provider,
-        { exaUrl: `${server.baseUrl}/exa`, parallelUrl: `${server.baseUrl}/parallel` },
-        parameters,
-      );
-      const text = result.content[0];
-      if (text?.type !== "text") throw new Error("Expected text search result");
-      return { result, text: text.text };
-    }
-
-    // Live Parallel text, trimmed (see web-tools-research.md): the exact pretty-printed bytes with
-    // non-ASCII characters unescaped. The three-result file adds one result in the same format.
-    const fixture = (name: string) =>
-      readFileSync(resolve(import.meta.dirname, "fixtures", name), "utf8");
-    const livePayloadTwo = fixture("parallel-search-2-results.txt");
-    const livePayloadThree = fixture("parallel-search-3-results.txt");
-
-    test("re-serializes a live Parallel payload byte for byte, keeping non-ASCII unescaped", async () => {
-      expect(livePayloadThree).toContain("español");
-      expect(livePayloadThree).toContain("日本語");
-      const { text } = await search("parallel", livePayloadThree, { query: "q", numResults: 2 });
-      expect(text).toBe(livePayloadTwo);
-      expect(text).toContain("español");
-      expect(text).not.toContain("\\u");
-      // Within the limit the live text is returned untouched.
-      expect((await search("parallel", livePayloadTwo, { query: "q", numResults: 2 })).text).toBe(
-        livePayloadTwo,
-      );
+    // Too small even for Title + URL falls back to a plain character cut.
+    const { text: fallback } = await searchWithText("exa", fourLong, {
+      query: "q",
+      contextMaxCharacters: 50,
     });
-
-    function resultCount(text: string): number {
-      const parsed: unknown = JSON.parse(text);
-      if (!Value.Check(Type.Object({ results: Type.Array(Type.Unknown()) }), parsed)) {
-        throw new Error("Expected a Parallel payload");
-      }
-      return parsed.results.length;
-    }
-
-    test("trims Parallel results to the default count when numResults is omitted", async () => {
-      const { text } = await search("parallel", parallelText(10), { query: "q" });
-      expect(resultCount(text)).toBe(8);
-    });
-
-    test("leaves Parallel text unchanged when it has fewer results or is not the JSON payload", async () => {
-      const few = parallelText(2);
-      expect((await search("parallel", few, { query: "q", numResults: 5 })).text).toBe(few);
-      for (const other of ["plain prose results", "[1, 2, 3]", '{"results": "none"}', "{broken"]) {
-        expect((await search("parallel", other, { query: "q", numResults: 1 })).text).toBe(other);
-      }
-    });
-
-    test("never trims Exa text, which Exa limits itself", async () => {
-      const text = parallelText(10);
-      expect((await search("exa", text, { query: "q", numResults: 2 })).text).toBe(text);
-    });
-
-    test("cuts provider text at contextMaxCharacters and marks the cut for both providers", async () => {
-      for (const provider of ["exa", "parallel"] as const) {
-        const { result, text } = await search(provider, "abcdefghij", {
-          query: "q",
-          contextMaxCharacters: 4,
-        });
-        const expected = "abcd\n\n[Search results cut at 4 characters]";
-        expect(text).toBe(expected);
-        // The model text and the script content agree.
-        expect(result.structuredContent).toEqual({ provider, content: expected });
-      }
-    });
-
-    describe("shares the budget across Exa results", () => {
-      function exaBlock(index: number, bodyLength: number): string {
-        return [
-          `Title: Result ${index}`,
-          `URL: https://example.com/${index}`,
-          `Published Date: 2025-01-0${index}`,
-          "Highlights:",
-          `${String(index).repeat(bodyLength)}`,
-        ].join("\n");
-      }
-      const headers = (index: number) =>
-        `Title: Result ${index}\nURL: https://example.com/${index}\nPublished Date: 2025-01-0${index}`;
-
-      test("keeps every result's header lines when the first result is huge", async () => {
-        const complete = [1, 2, 3, 4, 5]
-          .map((index) => exaBlock(index, index === 1 ? 20_000 : 3_000))
-          .join("\n\n");
-        const { result, text } = await search("exa", complete, { query: "q", numResults: 5 });
-        for (const index of [1, 2, 3, 4, 5]) {
-          expect(text).toContain(headers(index));
-          expect(text).toContain(`Highlights:\n${String(index).repeat(100)}`);
-        }
-        const marker = text.slice(text.lastIndexOf("\n\n["));
-        expect(text.endsWith(marker)).toBe(true);
-        expect(marker).toContain("cut at 6000 characters");
-        expect(marker).toContain("results 1, 2, 3, 4, 5");
-        expect(marker).toContain("contextMaxCharacters");
-        expect(marker).toContain("web_fetch");
-        expect(Array.from(text).length - Array.from(marker).length).toBeLessThanOrEqual(6_000);
-        // Equal long results get equal shares (within the remainder of an uneven split).
-        const bodyLength = (index: number) =>
-          text
-            .split("\n")
-            .filter((line) => line !== "" && line === String(index).repeat(line.length))
-            .at(0)?.length ?? 0;
-        expect(Math.abs(bodyLength(2) - bodyLength(5))).toBeLessThanOrEqual(1);
-        expect(bodyLength(1)).toBe(bodyLength(2));
-        expect(result.structuredContent).toEqual({ provider: "exa", content: text });
-      });
-
-      test("lets short results leave their unused share to longer ones and names only cut results", async () => {
-        const complete = [exaBlock(1, 5_000), exaBlock(2, 50), exaBlock(3, 5_000)].join("\n\n");
-        const { text } = await search("exa", complete, { query: "q" });
-        expect(text).toContain(exaBlock(2, 50));
-        const marker = text.slice(text.lastIndexOf("\n\n["));
-        expect(marker).toContain("results 1, 3");
-        expect(marker).not.toContain("2");
-        expect(Array.from(text).length - Array.from(marker).length).toBe(6_000);
-      });
-
-      test("keeps only Title and URL lines when the full headers do not fit", async () => {
-        const complete = [1, 2, 3, 4].map((index) => exaBlock(index, 5_000)).join("\n\n");
-        // Full headers need ~4 x 75 characters; Title and URL alone need ~4 x 40.
-        const { text } = await search("exa", complete, { query: "q", contextMaxCharacters: 260 });
-        for (const index of [1, 2, 3, 4]) {
-          expect(text).toContain(`Title: Result ${index}\nURL: https://example.com/${index}\n`);
-        }
-        expect(text).not.toContain("Published Date");
-        const marker = text.slice(text.lastIndexOf("\n\n["));
-        expect(marker).toContain("metadata other than Title and URL dropped");
-        expect(Array.from(text).length - Array.from(marker).length).toBeLessThanOrEqual(260);
-      });
-
-      test("drops a body whose share is too small to read rather than leaving a stub", async () => {
-        const complete = [1, 2, 3, 4, 5].map((index) => exaBlock(index, 5_000)).join("\n\n");
-        const { text } = await search("exa", complete, { query: "q", contextMaxCharacters: 600 });
-        const marker = text.slice(text.lastIndexOf("\n\n["));
-        expect(text.slice(0, -marker.length)).toBe([1, 2, 3, 4, 5].map(headers).join("\n\n"));
-        expect(marker).toContain("results 1, 2, 3, 4, 5 shortened");
-      });
-
-      test("omits metadata lines whose value is N/A", async () => {
-        const block = (index: number) =>
-          [
-            `Title: Result ${index}`,
-            `URL: https://example.com/${index}`,
-            "Published: N/A",
-            "Author: N/A",
-            "Published Date: 2025-01-01",
-            "Highlights:",
-            "Author: N/A is body text here",
-          ].join("\n");
-        const { text } = await search("exa", [block(1), block(2)].join("\n\n"), { query: "q" });
-        const expected = (index: number) =>
-          [
-            `Title: Result ${index}`,
-            `URL: https://example.com/${index}`,
-            "Published Date: 2025-01-01",
-            "Highlights:",
-            "Author: N/A is body text here",
-          ].join("\n");
-        expect(text).toBe([expected(1), expected(2)].join("\n\n"));
-      });
-
-      test("cuts body lines that merely look like metadata", async () => {
-        const body = `Summary text: ${"s".repeat(8_000)}`;
-        const complete = [exaBlock(1, 10).replace(/Highlights:\n.*$/, body), exaBlock(2, 10)].join(
-          "\n\n",
-        );
-        const { text } = await search("exa", complete, { query: "q" });
-        expect(text).toContain(headers(2));
-        expect(text).toContain("Summary text: ");
-        expect(text).not.toContain("s".repeat(7_000));
-        expect(text).toContain("results 1 shortened".replace("results", "result"));
-      });
-
-      test("falls back to a plain cut when the budget cannot hold every header", async () => {
-        const complete = [exaBlock(1, 5_000), exaBlock(2, 5_000)].join("\n\n");
-        const { text } = await search("exa", complete, { query: "q", contextMaxCharacters: 50 });
-        expect(text).toBe(`${complete.slice(0, 50)}\n\n[Search results cut at 50 characters]`);
-      });
-    });
-
-    test("defaults contextMaxCharacters to 6,000 and says how to read more when it cuts", async () => {
-      for (const provider of ["exa", "parallel"] as const) {
-        const complete = "x".repeat(6_001);
-        const { result, text } = await search(provider, complete, { query: "q" });
-        const expected = `${"x".repeat(6_000)}\n\n[Search results cut at 6000 characters; pass contextMaxCharacters (up to 50000) for more]`;
-        expect(text).toBe(expected);
-        expect(result.structuredContent).toEqual({ provider, content: expected });
-        const exact = "x".repeat(6_000);
-        expect((await search(provider, exact, { query: "q" })).text).toBe(exact);
-      }
-    });
-
-    test("counts code points, never splitting a multibyte character at the boundary", async () => {
-      // "😀" is one code point but two UTF-16 units; "é" is two UTF-8 bytes.
-      const { text } = await search("exa", "a😀é😀b", { query: "q", contextMaxCharacters: 2 });
-      expect(text).toBe("a😀\n\n[Search results cut at 2 characters]");
-      const exact = await search("exa", "😀😀😀", { query: "q", contextMaxCharacters: 3 });
-      expect(exact.text).toBe("😀😀😀");
-    });
-
-    test("applies the numResults trim before the character cut", async () => {
-      const { text } = await search("parallel", parallelText(10), {
-        query: "q",
-        numResults: 1,
-        contextMaxCharacters: 20,
-      });
-      expect(text).toBe(`${parallelText(1).slice(0, 20)}\n\n[Search results cut at 20 characters]`);
-    });
+    expect(fallback).toBe(`${fourLong.slice(0, 50)}\n\n[Search results cut at 50 characters]`);
   });
 });

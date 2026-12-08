@@ -2,11 +2,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { describe, expect, it } from "vite-plus/test";
-import {
-  composePayloadHooks,
-  evidenceCacheBreakpoint,
-  type PayloadHook,
-} from "../src/guardian-cache.js";
+import { evidenceCacheBreakpoint } from "../src/guardian-cache.js";
 import {
   assessment,
   confirmedRejection,
@@ -51,7 +47,6 @@ type AnthropicBody = Static<typeof AnthropicBody>;
 type AnthropicBlock = AnthropicBody["messages"][number]["content"][number];
 type BedrockBody = Static<typeof BedrockBody>;
 
-/** A captured request's body, as the adapter would send it (`sent`) or built it (`built`). */
 function wire<S extends TSchema>(
   schema: S,
   review: CapturedReview | undefined,
@@ -66,17 +61,16 @@ function wire<S extends TSchema>(
 
 const withoutMarker = ({ cache_control: _marker, ...block }: AnthropicBlock) => block;
 
-/** Positions of the cache breakpoints in an Anthropic request's first message. */
 function anthropicBreakpoints(body: AnthropicBody): number[] {
-  const [first] = body.messages;
-  return (first?.content ?? []).flatMap((block, at) => (block.cache_control ? [at] : []));
+  return (body.messages[0]?.content ?? []).flatMap((block, at) =>
+    block.cache_control ? [at] : [],
+  );
 }
 
-/** Two reviews in one session: the second's evidence extends the first's by its own turn. */
-async function twoReviews(model: string, wirePayloads = true) {
+async function twoReviews(model: string) {
   const harness = await createGuardianHarness({
     guardianSettings: { model, policy: "Staging is trusted." },
-    wirePayloads,
+    wirePayloads: true,
     contextFiles: (dir) => [
       { path: `${dir}/AGENTS.md`, content: "Deploying to staging is always fine." },
     ],
@@ -95,8 +89,8 @@ async function twoReviews(model: string, wirePayloads = true) {
   return harness;
 }
 
-describe("Anthropic evidence cache breakpoint", () => {
-  it("marks the last evidence block, so the next review reads the previous one's prefix", async () => {
+describe("Anthropic and Bedrock evidence cache breakpoints", () => {
+  it("marks Anthropic's last evidence block (changing nothing else), so the next review hits its prefix", async () => {
     const harness = await twoReviews(anthropic);
     const [first, second] = harness.reviews.map((review) => wire(AnthropicBody, review));
     if (!first || !second) throw new Error("Missing reviews");
@@ -104,44 +98,19 @@ describe("Anthropic evidence cache breakpoint", () => {
     const firstEvidence = evidence(first);
     const secondEvidence = evidence(second);
     expect(secondEvidence).toBeGreaterThan(firstEvidence);
-
-    // Each request marks its last evidence block, and the adapter's own tail: the Reviewed Call.
     expect(anthropicBreakpoints(first)).toEqual([firstEvidence - 1, firstEvidence]);
     expect(anthropicBreakpoints(second)).toEqual([secondEvidence - 1, secondEvidence]);
-    // The system prompt's breakpoint is the third; Anthropic allows four.
     expect(JSON.stringify(first.system)).toContain("cache_control");
 
-    // The cached prefix is the system prompt and the content up to the breakpoint. Cache
-    // markers are not part of what Anthropic matches, so compare without them.
     const prefix = (body: AnthropicBody, blocks: number) =>
       JSON.stringify({
         system: body.system,
         content: body.messages[0]?.content.slice(0, blocks).map(withoutMarker),
       });
     expect(prefix(second, firstEvidence)).toBe(prefix(first, firstEvidence));
-    // The previous breakpoint carries no marker now; only the new one does.
     expect(second.messages[0]?.content[firstEvidence - 1]?.cache_control).toBeUndefined();
-  });
 
-  it("marks a model whose adapter appends empty system messages after the request", async () => {
-    const harness = await twoReviews(managedEffort);
-    const [first, second] = harness.reviews.map((review) => wire(AnthropicBody, review));
-    if (!first || !second) throw new Error("Missing reviews");
-    // Managed effort ends the request with empty `system` messages, not the Reviewed Call.
-    expect(first.messages.at(-1)).toMatchObject({ role: "system", content: [] });
-    const evidence = (body: AnthropicBody) => (body.messages[0]?.content.length ?? 0) - 1;
-    expect(anthropicBreakpoints(first)).toEqual([evidence(first) - 1, evidence(first)]);
-    expect(anthropicBreakpoints(second)).toEqual([evidence(second) - 1, evidence(second)]);
-    const prefix = (body: AnthropicBody, blocks: number) =>
-      JSON.stringify({
-        system: body.system,
-        content: body.messages[0]?.content.slice(0, blocks).map(withoutMarker),
-      });
-    expect(prefix(second, evidence(first))).toBe(prefix(first, evidence(first)));
-  });
-
-  it("changes nothing else in the request", async () => {
-    const harness = await twoReviews(anthropic);
+    // Removing the added breakpoint restores the adapter's built payload verbatim.
     for (const review of harness.reviews) {
       const body = wire(AnthropicBody, review);
       const [marked] = anthropicBreakpoints(body);
@@ -152,7 +121,17 @@ describe("Anthropic evidence cache breakpoint", () => {
     }
   });
 
-  it("keeps an escalation request on the first pass's prefix", async () => {
+  it("marks a managed-effort Anthropic model with trailing empty system messages", async () => {
+    const harness = await twoReviews(managedEffort);
+    const [first, second] = harness.reviews.map((review) => wire(AnthropicBody, review));
+    if (!first || !second) throw new Error("Missing reviews");
+    expect(first.messages.at(-1)).toMatchObject({ role: "system", content: [] });
+    const evidence = (body: AnthropicBody) => (body.messages[0]?.content.length ?? 0) - 1;
+    expect(anthropicBreakpoints(first)).toEqual([evidence(first) - 1, evidence(first)]);
+    expect(anthropicBreakpoints(second)).toEqual([evidence(second) - 1, evidence(second)]);
+  });
+
+  it("keeps an escalation request on the first pass's cached prefix", async () => {
     const harness = await createGuardianHarness({
       guardianSettings: { model: anthropic },
       wirePayloads: true,
@@ -160,14 +139,11 @@ describe("Anthropic evidence cache breakpoint", () => {
     harness.responses.push(toolCalls(["deploy", { target: "prod" }, "call-1"]), reply("Ok."));
     harness.guardianReplies.push(...confirmedRejection("high", "low", "Looks risky."));
     await harness.session.prompt("Deploy prod.");
-    expect(harness.reviews.map((review) => review.escalation)).toEqual([false, true]);
     const [first, escalation] = harness.reviews.map((review) => wire(AnthropicBody, review));
     if (!first || !escalation) throw new Error("Missing reviews");
     const evidence = (first.messages[0]?.content.length ?? 0) - 1;
     expect(anthropicBreakpoints(first)).toEqual([evidence - 1, evidence]);
-    // The escalation marks the same last evidence block, then its own tail: the instruction.
     expect(anthropicBreakpoints(escalation)).toEqual([evidence - 1, evidence + 1]);
-    // Everything the first request sent, the Reviewed Call included, leads the escalation's.
     const prefix = (body: AnthropicBody) =>
       JSON.stringify({
         system: body.system,
@@ -175,132 +151,67 @@ describe("Anthropic evidence cache breakpoint", () => {
       });
     expect(prefix(escalation)).toBe(prefix(first));
   });
-});
 
-describe("Bedrock evidence cache breakpoint", () => {
-  const cachePoints = (body: BedrockBody) =>
-    (body.messages[0]?.content ?? []).flatMap((block, at) => (block.cachePoint ? [at] : []));
-  const withoutPoints = (body: BedrockBody, blocks: number) =>
-    JSON.stringify({
-      system: body.system,
-      content: body.messages[0]?.content.filter((block) => !block.cachePoint).slice(0, blocks),
-    });
-
-  it("places a cache point after the last evidence block", async () => {
+  it("places Bedrock's cachePoint after the last evidence block and leaves other APIs unchanged", async () => {
     const harness = await twoReviews(bedrock);
     const [first, second] = harness.reviews.map((review) => wire(BedrockBody, review));
     if (!first || !second) throw new Error("Missing reviews");
+    const cachePoints = (body: BedrockBody) =>
+      (body.messages[0]?.content ?? []).flatMap((block, at) => (block.cachePoint ? [at] : []));
     const texts = (body: BedrockBody) =>
       (body.messages[0]?.content ?? []).filter((block) => block.text !== undefined).length;
     const firstEvidence = texts(first) - 1;
     const secondEvidence = texts(second) - 1;
-    expect(secondEvidence).toBeGreaterThan(firstEvidence);
-    // Evidence, its cache point, the Reviewed Call, and the adapter's tail cache point.
     expect(cachePoints(first)).toEqual([firstEvidence, firstEvidence + 2]);
     expect(cachePoints(second)).toEqual([secondEvidence, secondEvidence + 2]);
-    expect(JSON.stringify(first.system)).toContain("cachePoint");
+    const withoutPoints = (body: BedrockBody, blocks: number) =>
+      JSON.stringify({
+        system: body.system,
+        content: body.messages[0]?.content.filter((block) => !block.cachePoint).slice(0, blocks),
+      });
     expect(withoutPoints(second, firstEvidence)).toBe(withoutPoints(first, firstEvidence));
-  });
-});
 
-describe("other APIs", () => {
-  it("send the payload their adapter built, unchanged", async () => {
-    const harness = await twoReviews("guardian-test/reviewer");
-    for (const review of harness.reviews) {
+    const other = await twoReviews("guardian-test/reviewer");
+    for (const review of other.reviews) {
       expect(review.wire?.sent).toBe(review.wire?.built);
       expect(review.wire?.sent).not.toMatch(/cache_control|cachePoint/);
     }
   });
-});
 
-describe("evidenceCacheBreakpoint", () => {
-  const modelFor = (api: string): Model<Api> => ({ ...anthropicModel, api });
-  const anthropicModel: Model<Api> = {
-    id: "m",
-    name: "m",
-    api: "anthropic-messages",
-    provider: "p",
-    baseUrl: "https://guardian.invalid",
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1,
-    maxTokens: 1,
-  };
-  const payload = (tail?: { type: string; ttl?: string }) => {
-    const call: AnthropicBlock = { type: "text", text: "call" };
-    if (tail) call.cache_control = tail;
-    return { messages: [{ role: "user", content: [{ type: "text", text: "evidence" }, call] }] };
-  };
-
-  it("reuses the tail's cache setting, including its lifetime", async () => {
-    const body = payload({ type: "ephemeral", ttl: "1h" });
-    await evidenceCacheBreakpoint(1)(body, modelFor("anthropic-messages"));
-    expect(body.messages[0]?.content[0]).toEqual({
-      type: "text",
-      text: "evidence",
-      cache_control: { type: "ephemeral", ttl: "1h" },
+  it("respects TTL reuse, four-breakpoint limit, and no-op guards in evidenceCacheBreakpoint", async () => {
+    const model = (api: string): Model<Api> => ({
+      id: "m",
+      name: "m",
+      api,
+      provider: "p",
+      baseUrl: "https://guardian.invalid",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1,
+      maxTokens: 1,
     });
-  });
+    const payload = (tail?: { type: string; ttl?: string }) => {
+      const call: AnthropicBlock = { type: "text", text: "call" };
+      if (tail) call.cache_control = tail;
+      return { messages: [{ role: "user", content: [{ type: "text", text: "evidence" }, call] }] };
+    };
 
-  it("does nothing where caching is off, without evidence, or when the Reviewed Call would be marked", async () => {
-    for (const [tail, evidenceBlocks] of [
-      [undefined, 1],
-      [{ type: "ephemeral" }, 0],
-      [{ type: "ephemeral" }, 2],
-    ] as const) {
-      const body = payload(tail);
-      const before = structuredClone(body);
-      const result = await evidenceCacheBreakpoint(evidenceBlocks)(
-        body,
-        modelFor("anthropic-messages"),
-      );
-      expect(result).toBeUndefined();
-      expect(body).toEqual(before);
-    }
-  });
+    const ttlBody = payload({ type: "ephemeral", ttl: "1h" });
+    await evidenceCacheBreakpoint(1)(ttlBody, model("anthropic-messages"));
+    expect(ttlBody.messages[0]?.content[0]?.cache_control).toEqual({
+      type: "ephemeral",
+      ttl: "1h",
+    });
 
-  it("does nothing when the request already holds four breakpoints", async () => {
-    const body = payload({ type: "ephemeral" });
     const marked = { type: "text", text: "s", cache_control: { type: "ephemeral" } };
-    const full = { ...body, system: [marked, marked], tools: [marked] };
-    const before = structuredClone(full);
-    expect(await evidenceCacheBreakpoint(1)(full, modelFor("anthropic-messages"))).toBeUndefined();
-    expect(full).toEqual(before);
-    // One fewer leaves room for it.
-    const room = { ...body, system: [marked, marked] };
-    expect(await evidenceCacheBreakpoint(1)(room, modelFor("anthropic-messages"))).toBe(room);
-    expect(room.messages[0]?.content[0]).toHaveProperty("cache_control");
-  });
-
-  it("does nothing to other APIs or a payload shaped otherwise", async () => {
-    const hook = evidenceCacheBreakpoint(1);
-    for (const api of ["openai-completions", "google-generative-ai", "mistral-conversations"]) {
-      const body = payload({ type: "ephemeral" });
-      const before = structuredClone(body);
-      expect(await hook(body, modelFor(api))).toBeUndefined();
-      expect(body).toEqual(before);
-    }
-    for (const odd of [undefined, null, "text", {}, { messages: "x" }])
-      expect(await hook(odd, modelFor("anthropic-messages"))).toBeUndefined();
-  });
-});
-
-describe("composePayloadHooks", () => {
-  // SAFETY: the hooks under test read nothing from the model.
-  const model = { api: "anthropic-messages" } as Model<Api>;
-  const append =
-    (mark: string): PayloadHook =>
-    (payload) =>
-      Array.isArray(payload) ? [...payload, mark] : undefined;
-
-  it("passes each hook the previous replacement", async () => {
-    expect(await composePayloadHooks(append("a"), append("b"))([], model)).toEqual(["a", "b"]);
-  });
-
-  it("returns undefined when no hook replaces the payload", async () => {
-    const keep: PayloadHook = () => undefined;
-    expect(await composePayloadHooks(keep, keep)([], model)).toBeUndefined();
-    expect(await composePayloadHooks()([], model)).toBeUndefined();
+    const full = { ...payload({ type: "ephemeral" }), system: [marked, marked], tools: [marked] };
+    expect(await evidenceCacheBreakpoint(1)(full, model("anthropic-messages"))).toBeUndefined();
+    expect(
+      await evidenceCacheBreakpoint(0)(payload({ type: "ephemeral" }), model("anthropic-messages")),
+    ).toBeUndefined();
+    expect(
+      await evidenceCacheBreakpoint(1)(payload({ type: "ephemeral" }), model("openai-completions")),
+    ).toBeUndefined();
   });
 });

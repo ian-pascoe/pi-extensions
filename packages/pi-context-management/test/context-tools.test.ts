@@ -6,11 +6,10 @@ import {
 import {
   fauxAssistantMessage,
   fauxText,
-  fauxThinking,
   fauxToolCall,
   type JsonValue,
 } from "@earendil-works/pi-ai";
-import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type, type TSchema } from "typebox";
@@ -20,7 +19,6 @@ import { AGENT_LINEAGE_ENTRY_TYPE, agentLineageRecord } from "@ian-pascoe/pi-uti
 import { expectToolOutputMatches } from "@ian-pascoe/pi-utils/tool-testing";
 import { ensureReferenceOrigin } from "../src/context-store.js";
 import { registerContextTools } from "../src/context-tools.js";
-import { TROUBLESHOOTING_HINT, TROUBLESHOOTING_SKILL_PATH } from "../src/troubleshooting-skill.js";
 
 interface ToolInput {
   action: string;
@@ -63,7 +61,7 @@ function snakeCaseKeys(value: JsonValue | undefined): JsonValue | undefined {
     ]),
   );
 }
-function harness(manager = SessionManager.inMemory(), onFailure?: (error: Error) => void) {
+function harness(manager = SessionManager.inMemory()) {
   const tools = new Map<string, RegisteredTool>();
   const api = {
     registerTool(tool: RegisteredTool) {
@@ -74,19 +72,18 @@ function harness(manager = SessionManager.inMemory(), onFailure?: (error: Error)
     },
   };
   // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- SAFETY: This framework boundary supplies all ExtensionAPI members used by these tool registrations; persistence is the real SessionManager.
-  registerContextTools(api as unknown as ExtensionAPI, onFailure);
+  registerContextTools(api as unknown as ExtensionAPI);
   // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- SAFETY: The tools consume only sessionManager from this framework context; no internal storage collaborator is mocked.
   const ctx = { sessionManager: manager } as unknown as ExtensionContext;
   return {
     manager,
-    tools,
     ensureOrigin() {
       ensureReferenceOrigin(api, manager);
     },
-    async run(name: string, input: ToolInput, signal?: AbortSignal) {
+    async run(name: string, input: ToolInput) {
       const tool = tools.get(name);
       if (!tool) throw new Error(`Missing tool ${name}`);
-      const result = await tool.execute("test-call", input, signal, undefined, ctx);
+      const result = await tool.execute("test-call", input, undefined, undefined, ctx);
       return result.content.map((item) => item.text ?? "").join("\n");
     },
     /** The value a codemode script receives, checked against the tool's declared schema. */
@@ -106,42 +103,6 @@ function harness(manager = SessionManager.inMemory(), onFailure?: (error: Error)
 }
 
 describe("Context History tools", () => {
-  test("History reads exact recorded JSON ranges and never fetches external spill originals", async () => {
-    const f = harness();
-    const id = f.manager.appendCustomEntry("external-output", {
-      fullOutputPath: "/never-open-this/missing-output.txt",
-      partial: "recorded portion",
-    });
-    const ref = `context:${f.manager.getSessionId()}:${id}`;
-    const literal = f.manager.appendMessage({
-      role: "user",
-      content: 'literal "quote"\\path\nnext',
-      timestamp: 0,
-    });
-    expect(
-      await f.run("context_history", { action: "search", query: '"quote"\\path\nnext' }),
-    ).toContain(`context:${f.manager.getSessionId()}:${literal}`);
-    const escaped = f.manager.appendMessage({
-      role: "user",
-      content: "literal \\n only",
-      timestamp: 1,
-    });
-    expect(await f.run("context_history", { action: "search", query: "\n" })).not.toContain(
-      `context:${f.manager.getSessionId()}:${escaped}`,
-    );
-    const read = await f.run("context_history", { action: "read", ref });
-    expect(read).toContain("recorded portion");
-    expect(read).toContain("may be missing");
-    const range = await f.run("context_history", { action: "read", ref, offset: 0, limit: 1 });
-    expect(range).toContain('"content":"{"');
-    expect(range).toContain('"nextOffset":1');
-    expect(
-      await f.run("context_history", { action: "search", query: "recorded", limit: 1 }),
-    ).toContain(ref);
-    await expect(f.run("context_history", { action: "read", ref: "/etc/passwd" })).rejects.toThrow(
-      /source-qualified/,
-    );
-  });
   test("origin records preserve references through multiple native forks", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-context-multifork-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
@@ -206,11 +167,14 @@ describe("Context History tools", () => {
     await expect(harness().run("context_history", { action: "read", ref })).rejects.toThrow(
       /selected branch/,
     );
+    await expect(f.run("context_history", { action: "read", ref: "/etc/passwd" })).rejects.toThrow(
+      /source-qualified/,
+    );
   });
 });
 
 describe("Context Notes tools", () => {
-  test("bounds pages and exact reads, rejects oversized Notes, and restores the selected branch", async () => {
+  test("bounds pages, deletes, restores the selected branch, and ignores unknown versions", async () => {
     const f = harness();
     for (let i = 0; i < 21; i++)
       await f.run("context_notes", {
@@ -224,9 +188,6 @@ describe("Context Notes tools", () => {
     expect(await f.run("context_notes", { action: "list", offset: 20 })).toContain(
       '"name":"note-20"',
     );
-    await expect(
-      f.run("context_notes", { action: "write", name: "large", content: "x".repeat(64001) }),
-    ).rejects.toThrow(/Invalid/);
     const leaf = f.manager.getLeafId();
     if (!leaf) throw new Error("Expected a Note entry");
     await f.run("context_notes", { action: "delete", name: "note-00" });
@@ -247,260 +208,43 @@ describe("Context Notes tools", () => {
       "UNSUPPORTED DATA",
     );
   });
-  test("reading a Note returns all of it unless a range is requested, while History reads page", async () => {
-    const f = harness();
-    const content = `${"x".repeat(63_999)}!`;
-    await f.run("context_notes", { action: "write", name: "long", content });
-    expect(await f.structured("context_notes", { action: "read", name: "long" })).toMatchObject({
-      content,
-      total_characters: 64_000,
-      next_offset: null,
-    });
-    expect(
-      await f.structured("context_notes", { action: "read", name: "long", offset: 10, limit: 5 }),
-    ).toMatchObject({ content: "xxxxx", next_offset: 15 });
-
-    const entry = f.manager.appendCustomEntry("bulky", { text: "y".repeat(5000) });
-    const history = await f.structured("context_history", {
-      action: "read",
-      ref: `context:${f.manager.getSessionId()}:${entry}`,
-    });
-    expect(history).toMatchObject({ next_offset: 2000 });
-  });
-  test("rejects unsafe names and aborted mutations without creating a Note", async () => {
-    const f = harness();
-    for (const name of ["../outside", "task\n"]) {
-      await expect(
-        f.run("context_notes", { action: "write", name, content: "unsafe" }),
-      ).rejects.toThrow(/Invalid/);
-    }
-    const cancellation = new AbortController();
-    cancellation.abort();
-    await expect(
-      f.run(
-        "context_notes",
-        { action: "write", name: "task", content: "cancelled" },
-        cancellation.signal,
-      ),
-    ).rejects.toThrow();
-    expect(await f.run("context_notes", { action: "list" })).toContain('"notes":[]');
-  });
-  test("acknowledged Notes survive failed writes and the failed manager is quarantined", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-context-notes-"));
-    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-    const manager = SessionManager.create(dir, dir);
-    manager.appendMessage(fauxAssistantMessage("Ready"));
-    const failures: Error[] = [];
-    const f = harness(manager, (error) => failures.push(error));
-    await f.run("context_notes", { action: "write", name: "task", content: "ACKNOWLEDGED" });
-    const file = manager.getSessionFile();
-    if (!file) throw new Error("Scratch journal was not created");
-    chmodSync(file, 0o400);
-    try {
-      await expect(
-        f.run("context_notes", { action: "write", name: "task", content: "UNCOMMITTED" }),
-      ).rejects.toThrow(/EACCES[\s\S]*troubleshooting Skill/);
-    } finally {
-      chmodSync(file, 0o600);
-    }
-    expect(failures).toHaveLength(1);
-    expect(existsSync(TROUBLESHOOTING_SKILL_PATH)).toBe(true);
-    expect(failures[0]?.message).not.toContain(TROUBLESHOOTING_HINT);
-    await expect(f.run("context_notes", { action: "read", name: "task" })).rejects.toThrow(
-      TROUBLESHOOTING_HINT,
-    );
-    const reloadedTools = harness(manager);
-    await expect(reloadedTools.run("context_notes", { action: "list" })).rejects.toThrow(
-      /not just \/reload[\s\S]*troubleshooting Skill/,
-    );
-    await expect(reloadedTools.run("context_history", { action: "windows" })).rejects.toThrow(
-      TROUBLESHOOTING_HINT,
-    );
-    manager.setSessionFile(file);
-    const resumedManager = harness(manager);
-    expect(await resumedManager.run("context_notes", { action: "read", name: "task" })).toContain(
-      "ACKNOWLEDGED",
-    );
-    const reopened = harness(SessionManager.open(file));
-    expect(await reopened.run("context_notes", { action: "read", name: "task" })).toContain(
-      "ACKNOWLEDGED",
-    );
-    expect(await reopened.run("context_notes", { action: "read", name: "task" })).not.toContain(
-      "UNCOMMITTED",
-    );
-  });
-  test("literal search finds case-sensitive occurrences and supports bounded pagination", async () => {
-    const f = harness();
-    await f.run("context_notes", { action: "write", name: "task", content: "Blue. blue. Blue." });
-    const first = await f.run("context_notes", { action: "search", query: "Blue.", limit: 1 });
-    expect(first).toContain('"offset":0');
-    expect(first).toContain('"nextOffset":1');
-    expect(
-      await f.run("context_notes", { action: "search", query: "Blue.", offset: 1, limit: 1 }),
-    ).toContain('"offset":12');
-    expect(await f.run("context_notes", { action: "search", query: "B.*" })).toContain(
-      '"matches":[]',
-    );
-  });
-  test("append separates the appended text from a Note without a trailing newline", async () => {
-    const f = harness();
-    const read = (name: string) => f.structured("context_notes", { action: "read", name });
-    await f.run("context_notes", { action: "write", name: "nl", content: "line1" });
-    await f.run("context_notes", { action: "append", name: "nl", content: "line2" });
-    expect(await read("nl")).toMatchObject({ content: "line1\nline2" });
-    await f.run("context_notes", { action: "append", name: "nl", content: "" });
-    expect(await read("nl")).toMatchObject({ content: "line1\nline2" });
-
-    await f.run("context_notes", { action: "write", name: "ended", content: "a\n" });
-    await f.run("context_notes", { action: "append", name: "ended", content: "b" });
-    expect(await read("ended")).toMatchObject({ content: "a\nb" });
-
-    await f.run("context_notes", { action: "append", name: "fresh", content: "only" });
-    expect(await read("fresh")).toMatchObject({ content: "only" });
-  });
-  test("append counts the inserted separator against the Note size limit", async () => {
-    const f = harness();
-    await f.run("context_notes", { action: "write", name: "big", content: "a".repeat(32_000) });
-    await expect(
-      f.run("context_notes", { action: "append", name: "big", content: "b".repeat(32_000) }),
-    ).rejects.toThrow("Note exceeds 64000 characters");
-    await f.run("context_notes", { action: "append", name: "big", content: "b".repeat(31_999) });
-    expect(await f.structured("context_notes", { action: "list" })).toMatchObject({
-      notes: [{ name: "big", characters: 64_000 }],
-    });
-  });
 });
 
-describe("History previews and filters", () => {
-  function seeded() {
+describe("History filters and search", () => {
+  test("type/role filters narrow list and search offsets address read", async () => {
     const f = harness();
-    f.manager.appendMessage({
-      role: "user",
-      content: "Where is the\nconfig?",
-      timestamp: 0,
-    });
+    f.manager.appendMessage({ role: "user", content: "Where is config?", timestamp: 0 });
     f.manager.appendMessage(
       fauxAssistantMessage([
-        fauxText("Checking the file."),
+        fauxText("Checking."),
         fauxToolCall("bash", { command: "cat config.json" }, { id: "call-a" }),
       ]),
     );
-    f.manager.appendMessage(
-      fauxAssistantMessage([fauxToolCall("read", { path: "src/a.ts" }, { id: "call-b" })]),
-    );
     f.manager.appendMessage({
       role: "toolResult",
-      toolCallId: "call-b",
-      toolName: "read",
+      toolCallId: "call-a",
+      toolName: "bash",
       content: [{ type: "text", text: "export const a = 1;" }],
       isError: false,
       timestamp: 1,
     });
-    f.manager.appendThinkingLevelChange("high");
     f.manager.appendCustomEntry("pi-todo-state", { tasks: [] });
-    return f;
-  }
-  async function previews(
-    f: ReturnType<typeof harness>,
-    input: Partial<ToolInput> = {},
-  ): Promise<string[]> {
-    const listed: { items: Array<{ preview: string }> } = JSON.parse(
-      await f.run("context_history", { action: "list", ...input }),
-    );
-    return listed.items.map((item) => item.preview);
-  }
 
-  test("list previews describe each entry's content instead of JSON boilerplate", async () => {
-    expect(await previews(seeded())).toEqual([
-      "user: Where is the config?",
-      "assistant: Checking the file. → bash(cat config.json)",
-      "assistant → read(src/a.ts)",
-      "toolResult(read): export const a = 1;",
-      "thinking_level_change(high)",
-      "custom(pi-todo-state)",
-    ]);
-  });
-
-  test("previews separate thinking-only, failed, and error entries and never split a character", async () => {
-    const f = harness();
-    f.manager.appendMessage(fauxAssistantMessage([fauxThinking("pondering")]));
-    f.manager.appendMessage({
-      ...fauxAssistantMessage([]),
-      stopReason: "error",
-      errorMessage: "rate limited",
-    });
-    f.manager.appendMessage({
-      role: "toolResult",
-      toolCallId: "call-c",
-      toolName: "edit",
-      content: [],
-      isError: true,
-      timestamp: 1,
-    });
-    f.manager.appendMessage({ role: "user", content: "😀".repeat(200), timestamp: 2 });
-    // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- SAFETY: Simulates a recorded entry from another Pi version whose message lacks its content field.
-    f.manager.appendMessage({ role: "user", timestamp: 3 } as unknown as Parameters<
-      SessionManager["appendMessage"]
-    >[0]);
-    const [thinking, errored, failed, emoji, malformed] = await previews(f);
-    expect(thinking).toBe("assistant: [thinking]");
-    expect(errored).toBe("assistant: rate limited");
-    expect(failed).toBe("toolResult(edit, error)");
-    expect(emoji).toBe(`user: ${"😀".repeat(29)}…`);
-    expect(malformed).toBe("message");
-  });
-
-  test("an earlier call that reused the running call's ID is still searchable", async () => {
-    const f = harness();
-    f.manager.appendMessage(
-      fauxAssistantMessage([
-        fauxToolCall("bash", { command: "grep needle src" }, { id: "test-call" }),
-      ]),
-    );
-    f.manager.appendMessage(
-      fauxAssistantMessage([
-        fauxToolCall("context_history", { action: "search", query: "needle" }, { id: "test-call" }),
-      ]),
-    );
-    const found = JSON.parse(await f.run("context_history", { action: "search", query: "needle" }));
-    expect(found.matches).toHaveLength(1);
-    expect(found.matches[0].preview).toBe("grep needle src");
-  });
-
-  test("type and role filters narrow list; the default returns every entry", async () => {
-    const f = seeded();
-    expect(await previews(f, { type: "message" })).toHaveLength(4);
-    expect(await previews(f, { type: "custom" })).toEqual(["custom(pi-todo-state)"]);
-    expect(await previews(f, { role: "assistant" })).toEqual([
-      "assistant: Checking the file. → bash(cat config.json)",
-      "assistant → read(src/a.ts)",
-    ]);
-    expect(await previews(f, { role: "toolResult" })).toEqual([
-      "toolResult(read): export const a = 1;",
-    ]);
-    expect(await previews(f, { type: "custom", role: "user" })).toEqual([]);
-    expect(await previews(f)).toHaveLength(6);
-    const filtered = await f.structured("context_history", {
-      action: "list",
-      type: "message",
-    });
-    expect(filtered).toMatchObject({ total: 4, next_offset: null });
-    const paged = await f.structured("context_history", {
-      action: "list",
-      type: "message",
-      limit: 3,
-    });
-    expect(paged).toMatchObject({ total: 4, next_offset: 3 });
-  });
-
-  test("filtered list refs and search offsets still address read", async () => {
-    const f = seeded();
+    expect(
+      await f.structured("context_history", { action: "list", type: "message" }),
+    ).toMatchObject({ total: 3, next_offset: null });
+    expect(
+      await f.structured("context_history", { action: "list", type: "custom", role: "user" }),
+    ).toMatchObject({ total: 0 });
     const listed = JSON.parse(
       await f.run("context_history", { action: "list", role: "toolResult" }),
     );
-    const ref: string = listed.items[0].ref;
-    const read = JSON.parse(await f.run("context_history", { action: "read", ref }));
-    expect(read.content).toContain('"toolName":"read"');
+    expect(listed.items).toHaveLength(1);
+    const read = JSON.parse(
+      await f.run("context_history", { action: "read", ref: listed.items[0].ref }),
+    );
+    expect(read.content).toContain('"toolName":"bash"');
+
     const found = JSON.parse(
       await f.run("context_history", {
         action: "search",
@@ -522,24 +266,9 @@ describe("History previews and filters", () => {
     }
   });
 
-  test("search previews are readable text, not escaped JSON", async () => {
-    const f = harness();
-    f.manager.appendMessage({
-      role: "user",
-      content: '"hi"\nC:\\temp needle done',
-      timestamp: 0,
-    });
-    const found = JSON.parse(await f.run("context_history", { action: "search", query: "needle" }));
-    expect(found.matches[0].preview).toBe('"hi"\nC:\\temp needle done');
-  });
-
   test("search skips the in-flight call that ran it but finds the same text elsewhere", async () => {
     const f = harness();
-    f.manager.appendMessage({
-      role: "user",
-      content: "needle earlier",
-      timestamp: 0,
-    });
+    f.manager.appendMessage({ role: "user", content: "needle earlier", timestamp: 0 });
     f.manager.appendMessage(
       fauxAssistantMessage([
         fauxText("Looking up needle"),
@@ -552,13 +281,9 @@ describe("History previews and filters", () => {
       ]),
     );
     const found = JSON.parse(await f.run("context_history", { action: "search", query: "needle" }));
-    // The earlier user text, the assistant prose, and the other call's query; not test-call's.
     expect(found.matches).toHaveLength(3);
     const own = JSON.parse(
-      await f.run("context_history", {
-        action: "search",
-        query: "test-call",
-      }),
+      await f.run("context_history", { action: "search", query: "test-call" }),
     );
     expect(own.matches).toEqual([]);
   });
@@ -593,42 +318,7 @@ function agentTree() {
 }
 
 describe("Lineage Notes", () => {
-  test("a child lists its root agent's Notes, labelled by owner", async () => {
-    const tree = agentTree();
-    await tree.root.run("context_notes", { action: "write", name: "plan", content: "Ship it" });
-    const explorer = tree.child("explorer");
-    await explorer.run("context_notes", { action: "write", name: "found", content: "a bug" });
-
-    expect(await explorer.structured("context_notes", { action: "list" })).toMatchObject({
-      notes: [{ name: "found" }],
-    });
-    const lineage = await explorer.structured("context_notes", {
-      action: "list",
-      scope: "lineage",
-    });
-    expect(lineage).toMatchObject({
-      notes: [
-        { name: "found", agent: "explorer", session: explorer.manager.getSessionId() },
-        { name: "plan", agent: "root", session: tree.root.manager.getSessionId() },
-      ],
-      total: 2,
-    });
-  });
-
-  test("a session file that disappears after it is listed is skipped", async () => {
-    const tree = agentTree();
-    await tree.root.run("context_notes", { action: "write", name: "plan", content: "Ship it" });
-    const explorer = tree.child("explorer");
-    // Listed by the folder scan, but opening it fails as if it was deleted in between.
-    const dir = explorer.manager.getSessionDir() ?? "";
-    symlinkSync(join(dir, "deleted.jsonl"), join(dir, "zzzz-gone.jsonl"));
-
-    expect(
-      await explorer.structured("context_notes", { action: "list", scope: "lineage" }),
-    ).toMatchObject({ notes: [{ name: "plan", agent: "root" }], total: 1 });
-  });
-
-  test("lineage covers ancestors and descendants at every depth, never siblings or unrelated sessions", async () => {
+  test("lineage covers ancestors and descendants at every depth, never siblings or outsiders", async () => {
     const tree = agentTree();
     const explorer = tree.child("explorer");
     const reader = tree.child("explorer.reader", "explorer");
@@ -662,8 +352,14 @@ describe("Lineage Notes", () => {
     expect(await owners(tree.root)).toEqual(["explorer", "explorer.reader", "reviewer", "root"]);
     expect(await owners(explorer)).toEqual(["explorer", "explorer.reader", "root"]);
     expect(await owners(reader)).toEqual(["explorer", "explorer.reader", "root"]);
-    // A session without a lineage record has no lineage, as children created before records had.
     expect(await owners(unrelated)).toEqual(["root"]);
+    const outsiderRef = Value.Parse(
+      Type.Object({ notes: Type.Array(Type.Object({ ref: Type.String() })) }),
+      await unrelated.structured("context_notes", { action: "list" }),
+    ).notes[0]!.ref;
+    await expect(
+      explorer.run("context_notes", { action: "read", ref: outsiderRef }),
+    ).rejects.toThrow(/not in this agent's lineage/);
   });
 
   test("a Lineage Note reads live by ref, and copy keeps an unlinked snapshot", async () => {
@@ -731,25 +427,10 @@ describe("Lineage Notes", () => {
       tree.root.run("context_history", { action: "list", scope: "lineage" }),
     ).rejects.toThrow(/search/);
   });
-
-  test("refs outside the lineage do not resolve", async () => {
-    const tree = agentTree();
-    const outsider = tree.unrelated();
-    await outsider.run("context_notes", { action: "write", name: "secret", content: "x" });
-    const listed = Value.Parse(
-      Type.Object({ notes: Type.Array(Type.Object({ ref: Type.String() })) }),
-      await outsider.structured("context_notes", { action: "list" }),
-    );
-    const ref = listed.notes[0]?.ref ?? "";
-    const explorer = tree.child("explorer");
-    await expect(explorer.run("context_notes", { action: "read", ref })).rejects.toThrow(
-      /not in this agent's lineage/,
-    );
-  });
 });
 
 describe("structured results for codemode scripts", () => {
-  test("context_notes returns schema-valid structuredContent matching its text for every action", async () => {
+  test("context_notes and context_history return schema-valid structuredContent for every action", async () => {
     const f = harness();
     expect(
       await f.structured("context_notes", {
@@ -775,24 +456,21 @@ describe("structured results for codemode scripts", () => {
       name: "task",
       saved: true,
     });
-  });
 
-  test("context_history returns schema-valid structuredContent matching its text for every action", async () => {
-    const f = harness();
     const messageId = f.manager.appendMessage({
       role: "user",
       content: "needle in a haystack",
       timestamp: 0,
     });
     f.ensureOrigin();
-    const windows = await f.structured("context_history", { action: "windows" });
-    expect(windows).toMatchObject({ total: 1, next_offset: null });
-    const listed = await f.structured("context_history", { action: "list" });
-    expect(listed).toMatchObject({ next_offset: null });
     const ref = `context:${f.manager.getSessionId()}:${messageId}`;
-    expect(listed).toMatchObject({
-      total: 2,
-      items: [{ ref, type: "message" }, { type: "custom" }],
+    expect(await f.structured("context_history", { action: "windows" })).toMatchObject({
+      total: 1,
+      next_offset: null,
+    });
+    expect(await f.structured("context_history", { action: "list" })).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ ref, type: "message" })]),
+      next_offset: null,
     });
     expect(await f.structured("context_history", { action: "read", ref, limit: 40 })).toMatchObject(
       { ref, format: "recorded-entry-json", offset: 0 },

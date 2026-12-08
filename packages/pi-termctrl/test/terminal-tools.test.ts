@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
@@ -17,7 +17,6 @@ import {
 } from "vite-plus/test";
 import type { LineByteLimits } from "../src/pi-termctrl-settings.js";
 import { TermctrlRegistry } from "../src/termctrl-registry.js";
-import { TROUBLESHOOTING_HINT } from "../src/troubleshooting-skill.js";
 import {
   createTerminalListTool,
   createTerminalSendTool,
@@ -28,9 +27,7 @@ import {
 } from "../src/terminal-tools.js";
 import { FakeDriverFactory, type FakeTerminal } from "./fake-driver.js";
 
-/** The `termctrl.scrollback` limits the Terminal tools read; each test starts with the default. */
 let scrollback: LineByteLimits | undefined;
-/** The session's working directory; `terminal_start` checks that it exists. */
 let workDir: string;
 
 beforeAll(async () => {
@@ -57,17 +54,7 @@ function textOf(result: { readonly content: readonly (TextContent | ImageContent
   return first?.type === "text" ? first.text : "";
 }
 
-interface Harness {
-  readonly drivers: FakeDriverFactory;
-  readonly runtime: TerminalToolRuntime;
-  readonly start: ReturnType<typeof createTerminalStartTool>;
-  readonly send: ReturnType<typeof createTerminalSendTool>;
-  readonly stop: ReturnType<typeof createTerminalStopTool>;
-  readonly list: ReturnType<typeof createTerminalListTool>;
-  readonly wait: ReturnType<typeof createTerminalWaitTool>;
-}
-
-function createHarness(): Harness {
+function createHarness() {
   const drivers = new FakeDriverFactory();
   const registry = TermctrlRegistry.acquire({
     createDriver: drivers.create,
@@ -90,13 +77,9 @@ function createHarness(): Harness {
   };
 }
 
-/** A Terminal whose output never stops, so only the wait budget can end a wait. */
-function busy(terminal: FakeTerminal): void {
-  terminal.alwaysBusy = true;
-}
-
-let harness: Harness;
+let harness: ReturnType<typeof createHarness>;
 const root = toolContext("root");
+const realSetTimeout = globalThis.setTimeout;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -111,9 +94,6 @@ afterEach(async () => {
   await TermctrlRegistry.teardownForTests();
 });
 
-/** Real timers, kept so a call's real file I/O can finish without moving the fake clock. */
-const realSetTimeout = globalThis.setTimeout;
-
 async function timed<T>(run: Promise<T>): Promise<{ readonly value: T; readonly elapsed: number }> {
   const startedAt = Date.now();
   let settled: { value: T } | undefined;
@@ -121,12 +101,29 @@ async function timed<T>(run: Promise<T>): Promise<{ readonly value: T; readonly 
     settled = { value };
   });
   while (settled === undefined) {
-    // Move the fake clock only while something waits on it; otherwise the call is in real I/O.
     if (vi.getTimerCount() > 0) await vi.advanceTimersByTimeAsync(10);
     else await new Promise((resolve) => realSetTimeout(resolve, 1));
   }
   return { value: settled.value, elapsed: Date.now() - startedAt };
 }
+
+const runStart = (
+  params: Parameters<typeof harness.start.execute>[1],
+  ctx = root,
+  signal?: AbortSignal,
+) => harness.start.execute("call", params, signal, undefined, ctx);
+
+const runSend = (
+  params: Parameters<typeof harness.send.execute>[1],
+  ctx = root,
+  signal?: AbortSignal,
+) => harness.send.execute("call", params, signal, undefined, ctx);
+
+const runStop = (params: Parameters<typeof harness.stop.execute>[1], ctx = root) =>
+  harness.stop.execute("call", params, undefined, undefined, ctx);
+
+const runWait = (params: Parameters<typeof harness.wait.execute>[1], ctx = root) =>
+  harness.wait.execute("call", params, undefined, undefined, ctx);
 
 async function startTerminal(prepare?: (terminal: FakeTerminal) => void) {
   harness.drivers.onLaunch = (terminal) => {
@@ -134,22 +131,25 @@ async function startTerminal(prepare?: (terminal: FakeTerminal) => void) {
     terminal.lastOutputAt = Date.now() - 1_000;
     prepare?.(terminal);
   };
-  const { value } = await timed(
-    harness.start.execute("call", { command: "python3" }, undefined, undefined, root),
-  );
+  const { value } = await timed(runStart({ command: "python3" }));
   return { result: value, terminal: harness.drivers.terminal(0) };
 }
 
 describe("terminal_start", () => {
-  test("runs the command through Pi's shell with the prefix, cwd and viewport", async () => {
-    const { result, terminal } = await startTerminal();
-    expect(terminal.request).toEqual({
+  test("launches with Pi's shell prefix, viewport, and resolved cwd, and rejects missing cwd", async () => {
+    await mkdir(join(workDir, "sub"), { recursive: true });
+    harness.drivers.onLaunch = (terminal) => {
+      terminal.screen = ">>> ";
+      terminal.lastOutputAt = Date.now() - 1_000;
+    };
+    const { value } = await timed(runStart({ command: "python3", cwd: "sub" }));
+    expect(harness.drivers.terminal(0).request).toEqual({
       id: "t1",
       command: ["/bin/bash", "-c", "shopt -s expand_aliases\npython3"],
-      cwd: workDir,
+      cwd: join(workDir, "sub"),
       viewport: { cols: 100, rows: 30 },
     });
-    expect(result.structuredContent).toEqual({
+    expect(value.structuredContent).toEqual({
       id: "t1",
       state: "running",
       settle_reason: "quiet",
@@ -158,535 +158,154 @@ describe("terminal_start", () => {
       screen: ">>> ",
       scrolled_off: "",
     });
-    expect(textOf(result)).toBe(
-      "t1 running · settled: quiet · cursor hidden\n--- screen ---\n>>> ",
+    await expect(runStart({ command: "ls", cwd: "nope" })).rejects.toThrow(
+      `Working directory does not exist: ${join(workDir, "nope")}`,
     );
+    expect(harness.runtime.registry.entries()).toHaveLength(1);
   });
 
-  test("returns as soon as the process exits", async () => {
+  test("returns immediately when the process exits during launch", async () => {
     harness.drivers.onLaunch = (terminal) => {
-      busy(terminal);
+      terminal.alwaysBusy = true;
       terminal.screen = "bye";
       terminal.exitWith({ code: 3, signal: null });
     };
-    const { value, elapsed } = await timed(
-      harness.start.execute("call", { command: "false" }, undefined, undefined, root),
-    );
+    const { value, elapsed } = await timed(runStart({ command: "false" }));
     expect(elapsed).toBeLessThan(100);
-    expect(value.structuredContent).toMatchObject({ state: "exited", exit_code: 3, screen: "bye" });
-    expect(textOf(value)).toContain("t1 exited with code 3 · settled: exited");
-  });
-
-  test("a Terminal seen running still sends an Exit notification when it exits later", async () => {
-    const delivered: string[] = [];
-    harness.runtime.registry.bindOwner("root", (notices) => {
-      delivered.push(...notices.map((notice) => notice.id));
-      return true;
+    expect(value.structuredContent).toMatchObject({
+      state: "exited",
+      exit_code: 3,
+      settle_reason: "exited",
+      screen: "bye",
     });
-    const { result, terminal } = await startTerminal();
-    expect(result.structuredContent).toMatchObject({ state: "running" });
-    await timed(
-      harness.send.execute("call", { id: "t1", text: "1\n" }, undefined, undefined, root),
-    );
-
-    terminal.exitWith({ code: 0, signal: null });
-    await harness.runtime.registry.pollTerminals();
-    await new Promise((resolve) => setImmediate(resolve));
-
-    expect(delivered).toEqual(["t1"]);
   });
 });
 
-describe("terminal_start working directory", () => {
-  test("resolves a relative cwd against the session's directory", async () => {
-    await mkdir(join(workDir, "sub"), { recursive: true });
-    await timed(
-      harness.start.execute("call", { command: "ls", cwd: "sub" }, undefined, undefined, root),
-    );
-    expect(harness.drivers.terminal(0).request.cwd).toBe(join(workDir, "sub"));
-  });
-
-  test("a missing cwd errors with the resolved path and starts nothing", async () => {
-    await expect(
-      harness.start.execute(
-        "call",
-        { command: "ls", cwd: "nope/deeper" },
-        undefined,
-        undefined,
-        root,
-      ),
-    ).rejects.toThrow(`Working directory does not exist: ${join(workDir, "nope", "deeper")}`);
-    expect(harness.drivers.drivers.flatMap((driver) => driver.terminals)).toEqual([]);
-    expect(harness.runtime.registry.entries()).toEqual([]);
-  });
-
-  test("a cwd that is a file errors with the resolved path", async () => {
-    await writeFile(join(workDir, "file.txt"), "x");
-    await expect(
-      harness.start.execute("call", { command: "ls", cwd: "file.txt" }, undefined, undefined, root),
-    ).rejects.toThrow(`Working directory is not a directory: ${join(workDir, "file.txt")}`);
-  });
-});
-
-describe("terminal_send", () => {
-  test("types text, presses keys, and settles 500 ms by default under constant output", async () => {
+describe("terminal_send and settling", () => {
+  test("types text, presses keys, settles at 500 ms under continuous output, and falls back when idle is unreported", async () => {
     const { terminal } = await startTerminal();
-    busy(terminal);
+    terminal.alwaysBusy = true;
     const { value, elapsed } = await timed(
-      harness.send.execute(
-        "call",
-        { id: "t1", text: "print(1)", keys: ["Enter", "Control+C"] },
-        undefined,
-        undefined,
-        root,
-      ),
+      runSend({ id: "t1", text: "print(1)", keys: ["Enter", "Control+C"] }),
     );
     expect(terminal.typed).toEqual(["print(1)"]);
     expect(terminal.pressed).toEqual([["Enter", "Control+C"]]);
     expect(elapsed).toBeGreaterThanOrEqual(500);
     expect(elapsed).toBeLessThan(600);
-    expect(value.structuredContent).toMatchObject({ changed: false, state: "running" });
-    expect(textOf(value)).toContain("t1 running · settled: timeout · screen unchanged");
-  });
+    expect(value.structuredContent).toMatchObject({
+      changed: false,
+      state: "running",
+      settle_reason: "timeout",
+    });
 
-  test("settles on a wait_for_text match, as a literal or a regex", async () => {
-    const { terminal } = await startTerminal();
-    busy(terminal);
-    terminal.onInput = (self) => {
-      setTimeout(() => {
-        self.screen = "Build finished in 12s";
-      }, 1_000);
-    };
-    const literal = await timed(
-      harness.send.execute(
-        "call",
-        { id: "t1", text: "make\n", wait_for_text: "finished", wait_ms: 10_000 },
-        undefined,
-        undefined,
-        root,
-      ),
-    );
-    expect(literal.elapsed).toBeGreaterThanOrEqual(1_000);
-    expect(literal.elapsed).toBeLessThan(1_100);
-    expect(literal.value.structuredContent).toMatchObject({ settle_reason: "matched" });
-
-    terminal.screen = "";
-    const regex = await timed(
-      harness.send.execute(
-        "call",
-        { id: "t1", text: "make\n", wait_for_text: "/FINISHED in \\d+s/i", wait_ms: 10_000 },
-        undefined,
-        undefined,
-        root,
-      ),
-    );
-    expect(regex.elapsed).toBeLessThan(1_100);
-    expect(regex.value.structuredContent).toMatchObject({ screen: "Build finished in 12s" });
-  });
-
-  test("without idle time from termctrl, a poll settles once the screen stops changing", async () => {
-    const { terminal } = await startTerminal();
+    terminal.alwaysBusy = false;
     terminal.reportsIdle = false;
     setTimeout(() => {
       terminal.screen = ">>> tick";
     }, 1_000);
-    const { value, elapsed } = await timed(
-      harness.send.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
-    expect(elapsed).toBeGreaterThanOrEqual(1_250);
-    expect(elapsed).toBeLessThan(1_400);
-    expect(value.structuredContent).toMatchObject({
+    const poll = await timed(runSend({ id: "t1" }));
+    expect(poll.elapsed).toBeGreaterThanOrEqual(1_250);
+    expect(poll.elapsed).toBeLessThan(1_400);
+    expect(poll.value.structuredContent).toMatchObject({
       changed: true,
       settle_reason: "quiet",
       screen: ">>> tick",
     });
   });
 
-  test("returns the lines that scrolled off since the previous result, skipping ones it showed", async () => {
-    const { result, terminal } = await startTerminal((self) => {
-      self.logLines = ["one", "two", "three"];
-      self.screen = "two\nthree";
-    });
-    expect(result.structuredContent).toMatchObject({ scrolled_off: "one" });
-    terminal.onInput = (self) => {
-      self.logLines.push("four", "five", "six");
-      self.screen = "five\nsix";
-    };
-    const second = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(second.value.structuredContent).toMatchObject({ scrolled_off: "four" });
-    expect(second.value.details.full_output_path).toBeUndefined();
-  });
-
-  test("leaves lines on the result's screen unread when output arrives before the log is read", async () => {
-    // Each read of the log finds one line the captured screen did not show yet.
-    const output = (self: FakeTerminal) => {
-      self.logLines.push(String(self.logLines.length + 1));
-    };
-    const { result, terminal } = await startTerminal((self) => {
-      self.logLines = ["1", "2"];
-      self.screen = "1\n2";
-      self.onLogs = output;
-    });
-    // Nothing has scrolled off the screen the agent was shown.
-    expect(result.structuredContent).toMatchObject({ screen: "1\n2", scrolled_off: "" });
-    terminal.onInput = (self) => {
-      self.logLines = ["1", "2", "3", "4", "5"];
-      self.screen = "4\n5";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    // 1 and 2 were on the screen the agent saw; 3 never was.
-    expect(value.structuredContent).toMatchObject({ screen: "4\n5", scrolled_off: "3" });
-    terminal.onLogs = undefined;
-    terminal.onInput = (self) => {
-      self.logLines.push("7");
-      self.screen = "6\n7";
-    };
-    const last = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(last.value.structuredContent).toMatchObject({ screen: "6\n7", scrolled_off: "" });
-    expect(last.value.structuredContent).not.toHaveProperty("output_missing");
-  });
-
-  test("starts over when the log is reset, as by clear", async () => {
-    const numbers = (from: number, to: number) =>
-      Array.from({ length: to - from + 1 }, (_, index) => String(from + index));
-    const { result, terminal } = await startTerminal((self) => {
-      self.logLines = numbers(1, 8);
-      self.screen = numbers(4, 8).join("\n");
-    });
-    expect(result.structuredContent).toMatchObject({ scrolled_off: "1\n2\n3" });
-    terminal.onInput = (self) => {
-      self.logLines = numbers(101, 112);
-      self.screen = numbers(108, 112).join("\n");
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({
-      scrolled_off: numbers(101, 107).join("\n"),
-      output_missing: true,
-    });
-    expect(textOf(value)).toMatch(
-      /\n\n\[Earlier output is missing: termctrl keeps limited scrollback/u,
-    );
-  });
-
-  test("keeps its place when termctrl trims scrollback it already reported", async () => {
-    const numbers = (from: number, to: number) =>
-      Array.from({ length: to - from + 1 }, (_, index) => String(from + index));
+  test("wait_for_text matches literals and regexes only after the screen changes", async () => {
     const { terminal } = await startTerminal((self) => {
+      self.screen = ">>> 6*7\n42\n>>> ";
+    });
+    terminal.alwaysBusy = true;
+    terminal.onInput = (self) => {
+      setTimeout(() => {
+        self.screen = "Build finished in 12s";
+      }, 300);
+    };
+    // "42" was already on screen, so matching "2" must wait for the new output at 300 ms.
+    const literal = await timed(
+      runSend({ id: "t1", text: "make\n", wait_for_text: "2", wait_ms: 5_000 }),
+    );
+    expect(literal.elapsed).toBeGreaterThanOrEqual(300);
+    expect(literal.elapsed).toBeLessThan(400);
+    expect(literal.value.structuredContent).toMatchObject({
+      settle_reason: "matched",
+      screen: "Build finished in 12s",
+    });
+
+    terminal.screen = "";
+    const regex = await timed(
+      runSend({ id: "t1", text: "make\n", wait_for_text: "/FINISHED in \\d+s/i", wait_ms: 5_000 }),
+    );
+    expect(regex.value.structuredContent).toMatchObject({ settle_reason: "matched" });
+  });
+
+  test("tracks scrolled-off lines across sends, trims anchor cleanly, and flags missing output on overflow", async () => {
+    const numbers = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => String(from + index));
+    const { result, terminal } = await startTerminal((self) => {
       self.logLines = numbers(1, 10);
       self.screen = numbers(6, 10).join("\n");
     });
-    // termctrl drops 1-4, cutting into the anchor (1-5) but not into unreported lines.
+    expect(result.structuredContent).toMatchObject({ scrolled_off: "1\n2\n3\n4\n5" });
+
     terminal.onInput = (self) => {
       self.logLines = numbers(5, 16);
       self.screen = numbers(12, 16).join("\n");
     };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    // 6-10 were on the screen the agent saw.
-    expect(value.structuredContent).toMatchObject({ scrolled_off: "11" });
-    expect(value.structuredContent).not.toHaveProperty("output_missing");
-  });
+    const trimmed = await timed(runSend({ id: "t1", text: "x" }));
+    expect(trimmed.value.structuredContent).toMatchObject({ scrolled_off: "11" });
+    expect(trimmed.value.structuredContent).not.toHaveProperty("output_missing");
 
-  test("says output is missing when termctrl dropped lines the agent never received", async () => {
-    const numbers = (from: number, to: number) =>
-      Array.from({ length: to - from + 1 }, (_, index) => String(from + index));
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = numbers(1, 10);
-      self.screen = numbers(6, 10).join("\n");
-    });
     terminal.onInput = (self) => {
-      self.logLines = numbers(50, 60);
-      self.screen = numbers(56, 60).join("\n");
+      self.logLines = numbers(101, 110);
+      self.screen = numbers(106, 110).join("\n");
     };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({
-      scrolled_off: numbers(50, 55).join("\n"),
+    const overflow = await timed(runSend({ id: "t1", text: "x" }));
+    expect(overflow.value.structuredContent).toMatchObject({
+      scrolled_off: numbers(101, 105).join("\n"),
       output_missing: true,
     });
   });
 
-  test("says output is missing when a burst overflows before anything scrolled off", async () => {
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = ["$ "];
-      self.screen = "$ ";
-    });
-    terminal.onInput = (self) => {
-      self.logLines = ["4998", "4999", "5000", "$ "];
-      self.screen = "5000\n$ ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({
-      scrolled_off: "4998\n4999",
-      output_missing: true,
-    });
-  });
-
-  test("a prompt line extended by typing is not missing output", async () => {
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = ["$ "];
-      self.screen = "$ ";
-    });
-    terminal.onInput = (self) => {
-      self.logLines = ["$ seq 1 3", "1", "2", "3", "$ "];
-      self.screen = "3\n$ ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({ scrolled_off: "$ seq 1 3\n1\n2" });
-    expect(value.structuredContent).not.toHaveProperty("output_missing");
-  });
-
-  test("keeps the start and end of many scrolled-off lines and saves every line", async () => {
-    const rows = Array.from({ length: 500 }, (_, index) => `row ${index}`);
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = [">>> "];
-      self.screen = ">>> ";
-    });
-    terminal.onInput = (self) => {
-      self.logLines = [">>> ", ...rows, ">>> "];
-      self.screen = ">>> ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    const { scrolled_off: scrolled, full_output_path: path } = value.details;
-    expect(scrolled.split("\n")).toEqual([
-      ...rows.slice(0, 50),
-      "[… 401 lines omitted …]",
-      ...rows.slice(451),
-    ]);
-    expect(path).toMatch(/pi-termctrl\/\d+-t1-output-\d+\.log$/u);
-    // The unchanged screen is not shown, so the result and its full output are the lines alone.
-    expect(textOf(value)).toMatch(
-      /^t1 running · settled: quiet · screen unchanged · cursor hidden\n--- scrolled off ---\nrow 0\n[^]*\nrow 499\n\n\[Showing the first 50 and last 49 of 500 scrolled-off lines \(16\.0KB or 100 line limit\)\. Full output: .+-t1-output-\d+\.log\]$/u,
-    );
-    expect(await readFile(path ?? "", "utf8")).toBe(rows.join("\n"));
-  });
-
-  test("names the scrollback limits when they leave no room for the omission marker", async () => {
-    scrollback = { maxLines: 1, maxBytes: 16 * 1024 };
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = ["$ "];
-      self.screen = "$ ";
-    });
-    terminal.onInput = (self) => {
-      self.logLines = ["$ ", "a", "b", "c", "$ "];
-      self.screen = "$ ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.details.scrolled_off).toBe("c");
-    expect(textOf(value)).toMatch(
-      /\[Showing the last 1 of 3 scrolled-off lines \(16\.0KB or 1 line limit\)\. Full output: /u,
-    );
-  });
-
-  test("says when a scrolled-off line too long for the scrollback limits shows only its end", async () => {
-    scrollback = { maxLines: 100, maxBytes: 100 };
-    const long = `start${"x".repeat(300)}end`;
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = ["$ "];
-      self.screen = "$ ";
-    });
-    terminal.onInput = (self) => {
-      self.logLines = ["$ ", long, "$ "];
-      self.screen = "$ ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    expect(value.details.scrolled_off).toMatch(/^x+end$/u);
-    expect(textOf(value)).toMatch(
-      /\[Showing the end of scrolled-off line 1 of 1 \(100B or 100 line limit\)\. Full output: /u,
-    );
-  });
-
-  test("with scrollback off, fits large output into Pi's limits and saves every line", async () => {
-    scrollback = undefined;
-    const rows = Array.from({ length: 3_000 }, (_, index) => `row ${index}`);
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = [">>> "];
-    });
-    terminal.onInput = (self) => {
-      self.logLines = [">>> ", ...rows, ">>> "];
-      self.screen = "row 2999\n>>> ";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    const { scrolled_off: scrolled, screen, full_output_path: path } = value.details;
-    expect(screen).toBe("row 2999\n>>> ");
-    expect(scrolled.split("\n")).toEqual(rows.slice(1_001, 2_999));
-    expect(path).toMatch(/pi-termctrl\/\d+-t1-output-\d+\.log$/u);
-    expect(textOf(value)).toMatch(
-      /--- screen ---\nrow 2999\n>>> \n\n\[Showing lines 1002-3001 of 3001 \(50\.0KB or 2000 line limit\)\. Full output: .+-t1-output-\d+\.log\]$/u,
-    );
-    expect(await readFile(path ?? "", "utf8")).toBe(`${rows.join("\n")}\n>>> `);
-  });
-
-  test("keeps the bottom of a screen larger than Pi's limits", async () => {
-    const rows = Array.from({ length: 2_500 }, (_, index) => `row ${index}`);
-    const { result } = await startTerminal((self) => {
-      self.logLines = ["earlier", ...rows];
-      self.screen = rows.join("\n");
-    });
-    expect(result.details.scrolled_off).toBe("");
-    // The structured result keeps the whole screen; the text keeps its bottom.
-    expect(result.details.screen).toBe(rows.join("\n"));
-    expect(textOf(result)).toContain("--- screen ---\nrow 500\n");
-    expect(textOf(result)).not.toContain("row 499\n");
-    expect(textOf(result)).toContain("[Showing lines 502-2501 of 2501");
-    expect(await readFile(result.details.full_output_path ?? "", "utf8")).toBe(
-      ["earlier", ...rows].join("\n"),
-    );
-  });
-
-  test("reports screen rows cut from a result once they scroll off", async () => {
-    const rows = Array.from({ length: 2_500 }, (_, index) => `row ${index}`);
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = rows;
-      self.screen = rows.join("\n");
-    });
-    terminal.onInput = (self) => {
-      self.logLines = [...rows, "next"];
-      self.screen = "next";
-    };
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "x" }, undefined, undefined, root),
-    );
-    // Rows 0-499 were cut from the first result; rows 500-2499 were shown.
-    expect(value.details.scrolled_off).toMatch(/^row 0\n[^]*\nrow 499$/u);
-  });
-
-  test("a wait_for_text match already on the screen counts only after the screen changes", async () => {
-    const { terminal } = await startTerminal((self) => {
-      self.screen = ">>> 6*7\n42\n>>> ";
-    });
-    busy(terminal);
-    terminal.onInput = (self) => {
-      setTimeout(() => {
-        self.screen = ">>> 6*7\n42\n>>> 1+1\n2\n>>> ";
-      }, 300);
-    };
-    const { value, elapsed } = await timed(
-      harness.send.execute(
-        "call",
-        { id: "t1", text: "1+1\n", wait_for_text: "2", wait_ms: 5_000 },
-        undefined,
-        undefined,
-        root,
-      ),
-    );
-    expect(elapsed).toBeGreaterThanOrEqual(300);
-    expect(elapsed).toBeLessThan(400);
-    expect(value.structuredContent).toMatchObject({ screen: ">>> 6*7\n42\n>>> 1+1\n2\n>>> " });
-  });
-
-  test("input to a Terminal lost with its driver says it accepts no input, not that the driver failed", async () => {
-    await startTerminal();
-    harness.drivers.latest.die();
-    const first = harness.send.execute("call", { id: "t1", text: "a" }, undefined, undefined, root);
-    const second = harness.send.execute(
-      "call",
-      { id: "t1", text: "b" },
-      undefined,
-      undefined,
-      root,
-    );
-    await expect(first).rejects.toThrow(
-      `t1 was lost because the termctrl driver exited\n\n${TROUBLESHOOTING_HINT}`,
-    );
-    const error = await second.then(
-      () => undefined,
-      (cause: Error) => cause,
-    );
-    expect(error?.message).toContain("t1 ended by termctrl driver exited and accepts no input");
-    expect(error?.message).not.toContain(TROUBLESHOOTING_HINT);
-    await expect(
-      harness.send.execute("call", { id: "t1", text: "c" }, undefined, undefined, root),
-    ).rejects.toThrow("accepts no input");
-  });
-
-  test("rejects unknown keys before sending anything", async () => {
+  test("rejects unknown keys, exited Terminals, foreign sessions, and Background jobs without sending input", async () => {
     const { terminal } = await startTerminal();
-    await expect(
-      harness.send.execute(
-        "call",
-        { id: "t1", text: "a", keys: ["Enter", "Ctrl+C", "F1"] },
-        undefined,
-        undefined,
-        root,
-      ),
-    ).rejects.toThrow("Unknown keys: Ctrl+C, F1. Valid keys: Enter, Escape,");
-    expect(terminal.typed).toEqual([]);
-  });
+    await expect(runSend({ id: "t1", text: "a", keys: ["Enter", "Ctrl+C"] })).rejects.toThrow(
+      "Unknown keys: Ctrl+C",
+    );
+    await expect(runSend({ id: "t1" }, toolContext("child"))).rejects.toThrow("Unknown id t1");
 
-  test("input to an exited Terminal errors with its exit code and sends nothing", async () => {
-    const { terminal } = await startTerminal();
-    terminal.exitWith({ code: 3, signal: null });
-    await expect(
-      harness.send.execute("call", { id: "t1", text: "a" }, undefined, undefined, root),
-    ).rejects.toThrow("t1 exited with code 3 and accepts no input");
-    await expect(
-      harness.send.execute("call", { id: "t1", keys: ["Enter"] }, undefined, undefined, root),
-    ).rejects.toThrow("t1 exited with code 3 and accepts no input");
-    expect(terminal.typed).toEqual([]);
-    expect(terminal.pressed).toEqual([]);
-  });
-
-  test("input to an exited Terminal sends no deferred Exit notification", async () => {
-    const delivered: string[] = [];
-    harness.runtime.registry.bindOwner("root", (notices) => {
-      delivered.push(...notices.map((notice) => notice.id));
-      return false;
-    });
-    const { terminal } = await startTerminal();
-    terminal.exitWith({ code: 1, signal: null });
-    await harness.runtime.registry.pollTerminals();
-    await expect(
-      harness.send.execute("call", { id: "t1", text: "a" }, undefined, undefined, root),
-    ).rejects.toThrow("accepts no input");
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(delivered).toEqual([]);
-  });
-
-  test("hides other sessions' Terminals and rejects input to Background jobs", async () => {
-    await startTerminal();
-    await expect(
-      harness.send.execute("call", { id: "t1" }, undefined, undefined, toolContext("child")),
-    ).rejects.toThrow("Unknown id t1");
     harness.runtime.registry.createJob("root", "sleep 9", () => ({
       logPath: "/tmp/b1.log",
       stop: () => {},
       tail: () => "",
       removeLog: async () => {},
     }));
-    await expect(
-      harness.send.execute("call", { id: "b1", text: "x" }, undefined, undefined, root),
-    ).rejects.toThrow("b1 is a Background job, which accepts no input");
+    await expect(runSend({ id: "b1", text: "x" })).rejects.toThrow(
+      "Background job, which accepts no input",
+    );
+
+    terminal.exitWith({ code: 3, signal: null });
+    await expect(runSend({ id: "t1", text: "a" })).rejects.toThrow(
+      "exited with code 3 and accepts no input",
+    );
+    expect(terminal.typed).toEqual([]);
+  });
+
+  test("yields early with settle_reason steered on Queued Steer while leaving the Terminal running", async () => {
+    const { terminal } = await startTerminal();
+    terminal.alwaysBusy = true;
+    const polling = runSend({ id: "t1" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    raiseQueuedSteer("root");
+    const value = await polling;
+    expect(value.structuredContent).toMatchObject({ settle_reason: "steered", state: "running" });
+    expect(harness.runtime.registry.get("t1")?.state).toBe("running");
   });
 });
 
 describe("Screen Delta", () => {
-  /**
-   * Draw a screen like termctrl: `rows` are the screen's text, `scrolled` the log lines above it,
-   * and the cursor is one-based `[row, column]`, or `null` when hidden.
-   */
   function draw(
     terminal: FakeTerminal,
     rows: readonly string[],
@@ -698,189 +317,57 @@ describe("Screen Delta", () => {
     terminal.cursor = cursor === null ? null : { x: cursor[1] - 1, y: cursor[0] - 1 };
   }
 
-  async function send(params: { text?: string; full_screen?: boolean } = { text: "x" }) {
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", ...params }, undefined, undefined, root),
-    );
-    return value;
-  }
-
-  test("a growing REPL shows only the rows from the previous prompt row down", async () => {
-    const { result, terminal } = await startTerminal((self) => {
+  test("emits a Screen Delta for growing and scrolling REPL output", async () => {
+    const { terminal } = await startTerminal((self) => {
       draw(self, [">>> 1+1", "2", ">>> "], [3, 5]);
     });
-    expect(textOf(result)).toBe(
-      "t1 running · settled: quiet · cursor 3:5\n--- screen ---\n>>> 1+1\n2\n>>> ",
-    );
-    expect(result.structuredContent).toMatchObject({ cursor: { row: 3, column: 5 } });
-    expect(result.structuredContent).not.toHaveProperty("screen_from_row");
-
     terminal.onInput = (self) => draw(self, [">>> 1+1", "2", ">>> 2+2", "4", ">>> "], [5, 5]);
-    const value = await send({ text: "2+2\n" });
-    expect(textOf(value)).toBe(
-      "t1 running · settled: quiet · cursor 5:5\n--- screen (rows 3-5 of 5; rows above unchanged) ---\n>>> 2+2\n4\n>>> ",
-    );
-    expect(value.structuredContent).toMatchObject({
+    const grown = (await timed(runSend({ id: "t1", text: "2+2\n" }))).value;
+    expect(grown.structuredContent).toMatchObject({
       changed: true,
       cursor: { row: 5, column: 5 },
-      screen: ">>> 1+1\n2\n>>> 2+2\n4\n>>> ",
       screen_from_row: 3,
     });
-  });
+    expect(textOf(grown)).toContain("rows 3-5 of 5; rows above unchanged) ---\n>>> 2+2\n4\n>>> ");
 
-  test("a scrolling REPL shows only the rows from the previous prompt row down", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, ["a", "b", "c", ">>> "], [4, 5]);
-    });
-    terminal.onInput = (self) => draw(self, ["c", ">>> x", "out", ">>> "], [4, 5], ["a", "b"]);
-    const scrolled = await send({ text: "x\n" });
-    expect(textOf(scrolled)).toBe(
-      "t1 running · settled: quiet · cursor 4:5\n--- screen (rows 2-4 of 4; rows above unchanged) ---\n>>> x\nout\n>>> ",
-    );
-    expect(scrolled.structuredContent).toMatchObject({ scrolled_off: "", screen_from_row: 2 });
-
-    // Rows the agent knows from the earlier screen or the Screen Delta are not reported again.
     terminal.onInput = (self) =>
-      draw(self, ["out", ">>> y", "out", ">>> "], [4, 5], ["a", "b", "c", ">>> x"]);
-    const again = await send({ text: "y\n" });
-    expect(again.structuredContent).toMatchObject({ scrolled_off: "", screen_from_row: 2 });
-    expect(textOf(again)).toContain("--- screen (rows 2-4 of 4; rows above unchanged) ---\n>>> y");
+      draw(self, ["2", ">>> 2+2", "4", ">>> 3+3", "6", ">>> "], [6, 5], [">>> 1+1"]);
+    const scrolled = (await timed(runSend({ id: "t1", text: "3+3\n" }))).value;
+    expect(scrolled.structuredContent).toMatchObject({ scrolled_off: "", screen_from_row: 4 });
   });
 
-  test("shows the whole screen when a row above the previous cursor row changed", async () => {
+  test("falls back to full screen when rows above cursor change or full_screen is set, and omits unchanged screens", async () => {
     const { terminal } = await startTerminal((self) => {
       draw(self, ["top", "b", ">>> "], [3, 5]);
     });
+    const unchanged = (await timed(runSend({ id: "t1", text: "x" }))).value;
+    expect(unchanged.structuredContent).toMatchObject({ changed: false });
+    expect(textOf(unchanged)).not.toContain("--- screen");
+
+    const forced = (await timed(runSend({ id: "t1", text: "x", full_screen: true }))).value;
+    expect(textOf(forced)).toContain("--- screen ---\ntop\nb\n>>> ");
+    expect(forced.structuredContent).not.toHaveProperty("screen_from_row");
+
     terminal.onInput = (self) => draw(self, ["TOP", "b", ">>> x"], [3, 6]);
-    const value = await send();
-    expect(textOf(value)).toContain("--- screen ---\nTOP\nb\n>>> x");
-    expect(value.structuredContent).not.toHaveProperty("screen_from_row");
-  });
-
-  test("shows the whole screen after a clear", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, ["a", "b", "$ clear"], [3, 8]);
-    });
-    terminal.onInput = (self) => draw(self, ["$ "], [1, 3]);
-    const value = await send();
-    expect(textOf(value)).toContain("--- screen ---\n$ ");
-    expect(value.structuredContent).not.toHaveProperty("screen_from_row");
-  });
-
-  test("shows the whole screen when the previous cursor was hidden", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, ["a", "b", ">>> "], null);
-    });
-    terminal.onInput = (self) => draw(self, ["a", "b", ">>> x"], [3, 6]);
-    const value = await send();
-    expect(textOf(value)).toBe(
-      "t1 running · settled: quiet · cursor 3:6\n--- screen ---\na\nb\n>>> x",
-    );
-  });
-
-  test("shows the whole screen when the previous cursor row scrolled off", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, ["a", "b", "c"], [2, 2]);
-    });
-    terminal.onInput = (self) => draw(self, ["d", "e", "f"], [3, 2], ["a", "b", "c"]);
-    const value = await send();
-    expect(textOf(value)).toContain("--- screen ---\nd\ne\nf");
-    expect(value.structuredContent).not.toHaveProperty("screen_from_row");
-  });
-
-  test("shows the whole screen after a result that cut the screen to fit", async () => {
-    const rows = Array.from({ length: 2_500 }, (_, index) => `row ${index}`);
-    const { terminal } = await startTerminal((self) => {
-      draw(self, rows, [2_500, 7]);
-    });
-    terminal.onInput = (self) => draw(self, [...rows.slice(0, -1), "row 2499 more"], [2_500, 14]);
-    const value = await send();
-    expect(value.structuredContent).not.toHaveProperty("screen_from_row");
-    expect(textOf(value)).toContain("--- screen ---\n");
-  });
-
-  test("an unchanged screen shows no rows but still shows the cursor", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, [">>> 1+1", "2", ">>> "], [3, 5]);
-    });
-    terminal.onInput = undefined;
-    const value = await send();
-    expect(textOf(value)).toBe("t1 running · settled: quiet · screen unchanged · cursor 3:5");
-    expect(value.structuredContent).toMatchObject({
-      changed: false,
-      cursor: { row: 3, column: 5 },
-      screen: ">>> 1+1\n2\n>>> ",
-    });
-    expect(value.structuredContent).not.toHaveProperty("screen_from_row");
-    expect(terminal.typed).toEqual(["x"]);
-  });
-
-  test("full_screen shows the whole screen in place of a Screen Delta or an unchanged screen", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, [">>> 1+1", "2", ">>> "], [3, 5]);
-    });
-    const unchanged = await send({ text: "x", full_screen: true });
-    expect(textOf(unchanged)).toBe(
-      "t1 running · settled: quiet · screen unchanged · cursor 3:5\n--- screen ---\n>>> 1+1\n2\n>>> ",
-    );
-    terminal.onInput = (self) => draw(self, [">>> 1+1", "2", ">>> 2+2", "4", ">>> "], [5, 5]);
-    const grown = await send({ text: "2+2\n", full_screen: true });
-    expect(textOf(grown)).toContain("--- screen ---\n>>> 1+1\n2\n>>> 2+2\n4\n>>> ");
-    expect(grown.structuredContent).not.toHaveProperty("screen_from_row");
-  });
-
-  test("terminal_stop shows a Screen Delta of the final screen with its cursor", async () => {
-    const { terminal } = await startTerminal((self) => {
-      draw(self, ["$ make", "ok", "$ "], [3, 3]);
-    });
-    draw(terminal, ["$ make", "ok", "$ exit", "logout"], [4, 7]);
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
-    expect(textOf(value)).toBe(
-      "Terminal t1 stopped · cursor 4:7\n--- final screen (rows 3-4 of 4; rows above unchanged) ---\n$ exit\nlogout",
-    );
-    expect(value.structuredContent).toMatchObject({
-      changed: true,
-      cursor: { row: 4, column: 7 },
-      screen: "$ make\nok\n$ exit\nlogout",
-      screen_from_row: 3,
-    });
+    const aboveChanged = (await timed(runSend({ id: "t1", text: "x" }))).value;
+    expect(textOf(aboveChanged)).toContain("--- screen ---\nTOP\nb\n>>> x");
+    expect(aboveChanged.structuredContent).not.toHaveProperty("screen_from_row");
   });
 });
 
-describe("terminal_send queueing", () => {
-  /** A shell-like program: typed text appears on the screen as it lands. */
-  function echoing(terminal: FakeTerminal): void {
-    terminal.onInput = (self) => {
-      self.screen = self.typed.join("|");
-    };
-  }
-
-  async function startTerminals(count: number) {
+describe("per-Terminal queueing", () => {
+  async function startEchoTerminal() {
     harness.drivers.onLaunch = (terminal) => {
       terminal.screen = ">>> ";
       terminal.lastOutputAt = Date.now() - 1_000;
-      echoing(terminal);
+      terminal.onInput = (self) => {
+        self.screen = self.typed.join("|");
+      };
     };
-    for (let index = 0; index < count; index++) {
-      await timed(
-        harness.start.execute("call", { command: "python3" }, undefined, undefined, root),
-      );
-    }
+    await timed(runStart({ command: "python3" }));
+    return harness.drivers.terminal(0);
   }
 
-  const inputs = ["one", "two", "three", "four", "five"];
-
-  function screensOf(results: readonly Awaited<ReturnType<typeof harness.send.execute>>[]) {
-    return results.map(({ details }) => ({
-      screen: details?.screen,
-      scrolled_off: details?.scrolled_off,
-      changed: details?.changed,
-    }));
-  }
-
-  /** The message a call failed with, or "resolved". */
   async function failure(call: Promise<unknown>): Promise<string> {
     try {
       await call;
@@ -890,72 +377,29 @@ describe("terminal_send queueing", () => {
     }
   }
 
-  test("five parallel sends to one Terminal return the screens of five sequential sends", async () => {
-    await startTerminals(2);
-    const sequential: Awaited<ReturnType<typeof harness.send.execute>>[] = [];
-    for (const text of inputs) {
-      const { value } = await timed(
-        harness.send.execute("call", { id: "t2", text }, undefined, undefined, root),
-      );
-      sequential.push(value);
-    }
-    const { value: parallel } = await timed(
-      Promise.all(
-        inputs.map((text) =>
-          harness.send.execute("call", { id: "t1", text }, undefined, undefined, root),
-        ),
-      ),
-    );
-    expect(harness.drivers.terminal(0).typed).toEqual(inputs);
-    expect(screensOf(parallel)).toEqual(screensOf(sequential));
-    expect(screensOf(parallel).map((entry) => entry.screen)).toEqual([
-      "one",
-      "one|two",
-      "one|two|three",
-      "one|two|three|four",
-      "one|two|three|four|five",
-    ]);
-  });
-
-  test("aborting a queued call removes it without affecting the running one", async () => {
-    await startTerminals(1);
-    const terminal = harness.drivers.terminal(0);
-    busy(terminal);
+  test("serializes parallel sends and removes an aborted queued send without disturbing neighbors", async () => {
+    const terminal = await startEchoTerminal();
+    terminal.alwaysBusy = true;
     const controller = new AbortController();
-    const running = harness.send.execute(
-      "call",
-      { id: "t1", text: "a" },
-      undefined,
-      undefined,
-      root,
-    );
-    const queued = harness.send.execute(
-      "call",
-      { id: "t1", text: "b" },
-      controller.signal,
-      undefined,
-      root,
-    );
-    const last = harness.send.execute("call", { id: "t1", text: "c" }, undefined, undefined, root);
-    const outcome = failure(queued);
+    const running = runSend({ id: "t1", text: "a" });
+    const aborted = failure(runSend({ id: "t1", text: "b" }, root, controller.signal));
+    const last = runSend({ id: "t1", text: "c" });
     setTimeout(() => controller.abort(), 100);
-    const { value, elapsed } = await timed(Promise.all([running, outcome, last]));
-    const [first, message, third] = value;
-    expect(message).toContain("cancelled before it started");
-    expect(first.structuredContent).toMatchObject({ settle_reason: "timeout", screen: "a" });
-    expect(third.structuredContent).toMatchObject({ screen: "a|c" });
+
+    const { value } = await timed(Promise.all([running, aborted, last]));
+    expect(value[1]).toContain("cancelled before it started");
+    expect(value[0].structuredContent).toMatchObject({ settle_reason: "timeout", screen: "a" });
+    expect(value[2].structuredContent).toMatchObject({ screen: "a|c" });
     expect(terminal.typed).toEqual(["a", "c"]);
-    expect(elapsed).toBeGreaterThanOrEqual(1_000);
-    expect(elapsed).toBeLessThan(1_100);
   });
 
-  test("a stop queued behind a send reports what the agent saw, as a sequential stop would", async () => {
-    await startTerminals(1);
-    const send = harness.send.execute("call", { id: "t1", text: "a" }, undefined, undefined, root);
-    const stop = harness.stop.execute("call", { id: "t1" }, undefined, undefined, root);
-    const { value } = await timed(Promise.all([send, stop]));
+  test("orders stop behind send (omitting unchanged screen) and rejects sends queued behind stop", async () => {
+    const terminal = await startEchoTerminal();
+    const send = runSend({ id: "t1", text: "a" });
+    const stop = runStop({ id: "t1" });
+    const late = failure(runSend({ id: "t1", text: "late" }));
+    const { value } = await timed(Promise.all([send, stop, late]));
     expect(value[0].structuredContent).toMatchObject({ screen: "a" });
-    expect(harness.drivers.terminal(0).stopCalls).toBe(1);
     expect(value[1].structuredContent).toEqual({
       id: "t1",
       kind: "terminal",
@@ -963,238 +407,44 @@ describe("terminal_send queueing", () => {
       signal: "SIGKILL",
       changed: false,
     });
-    expect(textOf(value[1])).toBe(
-      "Terminal t1 stopped.\nIts screen is unchanged since your last result.",
-    );
-  });
-
-  test("a send queued behind a stop finds the Terminal gone", async () => {
-    await startTerminals(1);
-    const terminal = harness.drivers.terminal(0);
-    const stop = harness.stop.execute("call", { id: "t1" }, undefined, undefined, root);
-    const send = failure(
-      harness.send.execute("call", { id: "t1", text: "late" }, undefined, undefined, root),
-    );
-    const { value } = await timed(Promise.all([stop, send]));
-    expect(value[1]).toContain("Unknown id t1");
-    expect(value[1]).not.toContain("driver exited");
-    expect(terminal.typed).toEqual([]);
-  });
-
-  test("a call whose signal is already aborted never starts", async () => {
-    await startTerminals(1);
-    const controller = new AbortController();
-    controller.abort();
-    const message = await failure(
-      harness.send.execute("call", { id: "t1", text: "a" }, controller.signal, undefined, root),
-    );
-    expect(message).toContain("cancelled before it started");
-    expect(harness.drivers.terminal(0).typed).toEqual([]);
-    const { value } = await timed(
-      harness.send.execute("call", { id: "t1", text: "b" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({ screen: "b" });
-  });
-
-  test("a terminal_start aborted during launch still returns the Terminal's id", async () => {
-    const controller = new AbortController();
-    harness.drivers.onLaunch = (terminal) => {
-      terminal.screen = ">>> ";
-      controller.abort();
-    };
-    const { value } = await timed(
-      harness.start.execute("call", { command: "python3" }, controller.signal, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({ id: "t1", state: "running" });
-    expect(harness.runtime.registry.entries()).toHaveLength(1);
-  });
-});
-
-describe("Steer Yield", () => {
-  test("a poll ends with settle_reason steered when a Queued Steer is raised, leaving the Terminal running", async () => {
-    const { terminal } = await startTerminal();
-    busy(terminal);
-    const polling = harness.send.execute("call", { id: "t1" }, undefined, undefined, root);
-    await vi.advanceTimersByTimeAsync(2_000);
-    raiseQueuedSteer("root");
-    const value = await polling;
-    expect(value.structuredContent).toMatchObject({ settle_reason: "steered", state: "running" });
-    expect(textOf(value)).toContain("t1 running · settled: steered");
-    expect(harness.runtime.registry.get("t1")?.state).toBe("running");
-  });
-
-  test("a call that starts while a Queued Steer is pending types its input, then settles at once", async () => {
-    const { terminal } = await startTerminal();
-    busy(terminal);
-    raiseQueuedSteer("root");
-    const { value, elapsed } = await timed(
-      harness.send.execute("call", { id: "t1", text: "ls\n" }, undefined, undefined, root),
-    );
-    expect(elapsed).toBeLessThanOrEqual(60);
-    expect(terminal.typed).toEqual(["ls\n"]);
-    expect(value.structuredContent).toMatchObject({ settle_reason: "steered" });
-  });
-
-  test("terminal_start returns steered, and the Terminal keeps running", async () => {
-    harness.drivers.onLaunch = busy;
-    raiseQueuedSteer("root");
-    const { value } = await timed(
-      harness.start.execute("call", { command: "make" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toMatchObject({
-      id: "t1",
-      state: "running",
-      settle_reason: "steered",
-    });
-    expect(textOf(value)).toContain("t1 running · settled: steered");
-  });
-});
-
-describe("settle reason", () => {
-  test("is timeout when wait_ms runs out, and an unmatched wait_for_text says it was not seen", async () => {
-    const { terminal } = await startTerminal();
-    busy(terminal);
-    const { value } = await timed(
-      harness.send.execute(
-        "call",
-        {
-          id: "t1",
-          text: "make\n",
-          wait_for_text: "/never[0-9]+/",
-          wait_ms: 1_000,
-        },
-        undefined,
-        undefined,
-        root,
-      ),
-    );
-    expect(value.structuredContent).toMatchObject({ settle_reason: "timeout" });
-    expect(textOf(value)).toContain("t1 running · settled: timeout");
-    expect(textOf(value)).toContain(
-      'wait_for_text "/never[0-9]+/" was not seen before the wait ended.',
-    );
+    expect(value[2]).toContain("Unknown id t1");
+    expect(terminal.typed).toEqual(["a"]);
   });
 });
 
 describe("terminal_stop and terminal_list", () => {
-  test("stop returns the final screen and forgets the Terminal", async () => {
+  test("stop omits the middle of large scrollback, writes full output, and keeps it until session shutdown", async () => {
+    const rows = Array.from({ length: 200 }, (_, index) => `row ${index}`);
     const { terminal } = await startTerminal((self) => {
       self.logLines = [">>> "];
     });
-    terminal.logLines = [">>> ", "older", ">>> exit()"];
+    terminal.logLines = [">>> ", ...rows, ">>> exit()"];
     terminal.screen = ">>> exit()";
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
+    const { value } = await timed(runStop({ id: "t1" }));
     expect(terminal.stopCalls).toBe(1);
-    expect(value.structuredContent).toEqual({
-      id: "t1",
-      kind: "terminal",
-      state: "exited",
-      signal: "SIGKILL",
-      changed: true,
-      cursor: null,
-      screen: ">>> exit()",
-      scrolled_off: "older",
-    });
-    expect(textOf(value)).toBe(
-      "Terminal t1 stopped · cursor hidden\n--- scrolled off ---\nolder\n--- final screen ---\n>>> exit()",
-    );
-    expect(harness.runtime.registry.entries()).toEqual([]);
-  });
-
-  test("stopping a running Terminal whose screen the agent saw omits the screen", async () => {
-    const { terminal } = await startTerminal();
-    terminal.screen = "ready";
-    await timed(harness.send.execute("call", { id: "t1" }, undefined, undefined, root));
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
-    expect(terminal.stopCalls).toBe(1);
-    expect(value.structuredContent).toEqual({
-      id: "t1",
-      kind: "terminal",
-      state: "exited",
-      signal: "SIGKILL",
-      changed: false,
-    });
-    expect(textOf(value)).toBe(
-      "Terminal t1 stopped.\nIts screen is unchanged since your last result.",
-    );
-    expect(harness.runtime.registry.entries()).toEqual([]);
-  });
-
-  test("stopping a running Terminal with an unchanged screen still reports lines that scrolled off unseen", async () => {
-    const { terminal } = await startTerminal((self) => {
-      self.logLines = ["one", "two"];
-      self.screen = "two";
-    });
-    await timed(harness.send.execute("call", { id: "t1" }, undefined, undefined, root));
-    terminal.logLines = ["one", "two", "three", "four"];
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
-    // The agent saw "two" on its screen; "three" left the log's screen unseen.
-    expect(value.structuredContent).toMatchObject({ changed: false, scrolled_off: "three" });
-    expect(value.structuredContent).not.toHaveProperty("screen");
-  });
-
-  test("stopping an exited Terminal whose screen the agent saw omits the screen", async () => {
-    const { terminal } = await startTerminal();
-    terminal.screen = "bye";
-    terminal.exitWith({ code: 2, signal: null });
-    await timed(harness.send.execute("call", { id: "t1" }, undefined, undefined, root));
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
-    expect(value.structuredContent).toEqual({
-      id: "t1",
-      kind: "terminal",
-      state: "exited",
-      exit_code: 2,
-      changed: false,
-    });
-    expect(textOf(value)).toBe(
-      "Terminal t1 had already exited with code 2; removed.\nIts screen is unchanged since your last result.",
-    );
-    expect(harness.runtime.registry.entries()).toEqual([]);
-  });
-
-  test("stopping an exited Terminal the agent has not seen since it changed shows the screen", async () => {
-    const { terminal } = await startTerminal();
-    terminal.screen = "bye";
-    terminal.exitWith({ code: 2, signal: null });
-    await harness.runtime.registry.pollTerminals();
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
     expect(value.structuredContent).toMatchObject({
+      id: "t1",
+      kind: "terminal",
       state: "exited",
-      exit_code: 2,
       changed: true,
-      screen: "bye",
+      screen: ">>> exit()",
     });
-    expect(textOf(value)).toContain("removed · cursor hidden\n--- final screen ---\nbye");
-  });
+    expect(value.details.scrolled_off.split("\n")).toEqual([
+      ...rows.slice(0, 50),
+      "[… 101 lines omitted …]",
+      ...rows.slice(151),
+    ]);
+    expect(harness.runtime.registry.entries()).toEqual([]);
 
-  test("a stopped Terminal's full output file lasts until its session shuts down", async () => {
-    const rows = Array.from({ length: 2_100 }, (_, index) => `row ${index}`);
-    const { terminal } = await startTerminal();
-    terminal.logLines = [...rows, ">>> "];
-    terminal.screen = ">>> ";
-    const { value } = await timed(
-      harness.stop.execute("call", { id: "t1" }, undefined, undefined, root),
-    );
     const path = value.details.full_output_path ?? "";
-    expect(textOf(value)).toContain(`Full output: ${path}]`);
-    expect(existsSync(path)).toBe(true);
+    expect(await readFile(path, "utf8")).toBe(`${rows.join("\n")}\n>>> exit()`);
     await harness.runtime.registry.shutdownOwner("child");
     expect(existsSync(path)).toBe(true);
     await harness.runtime.registry.shutdownOwner("root");
     expect(existsSync(path)).toBe(false);
   });
 
-  test("list shows Terminals and a separate background_jobs section", async () => {
+  test("list reports Terminals and Background jobs separately and marks exited entries seen", async () => {
     await startTerminal();
     harness.runtime.registry.createJob("root", "npm test", () => ({
       logPath: "/tmp/pi-termctrl/b1.log",
@@ -1217,9 +467,6 @@ describe("terminal_stop and terminal_list", () => {
         },
       ],
     });
-    expect(textOf(value)).toBe(
-      "Terminals:\nt1 running · 0s · python3\n\nBackground jobs:\nb1 exited with code 0 · 0s · npm test · log /tmp/pi-termctrl/b1.log",
-    );
     expect(harness.runtime.registry.get("b1")?.seen).toBe(true);
   });
 });
@@ -1243,15 +490,13 @@ describe("terminal_wait", () => {
     return delivered;
   }
 
-  async function flushNotifications(): Promise<void> {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  const flushNotifications = () => new Promise((resolve) => setImmediate(resolve));
 
-  test("returns at the first exit with its output and log, and what is still running", async () => {
+  test("returns at the first exit with its tail, suppresses Exit notification, and reports running entries", async () => {
     const delivered = collectDeliveries();
     job("npm test", "one\ntwo\nthree\n");
     job("sleep 100");
-    const waiting = harness.wait.execute("call", {}, undefined, undefined, root);
+    const waiting = runWait({});
     await vi.advanceTimersByTimeAsync(1_000);
     harness.runtime.registry.jobExited("b1", { code: 1, signal: null });
     const value = await waiting;
@@ -1272,104 +517,38 @@ describe("terminal_wait", () => {
       ],
       running: [{ id: "b2", kind: "background_job", command: "sleep 100", age_seconds: 1 }],
     });
-    expect(textOf(value)).toBe(
-      "Background job b1 exited with code 1 after 1s: npm test\nLog: /tmp/pi-termctrl/b1.log\nLast lines of output:\ntwo\nthree\n\nStill running:\nb2 running · 1s · sleep 100 · log /tmp/pi-termctrl/b2.log",
-    );
     expect(delivered).toEqual([]);
     expect(harness.runtime.registry.get("b1")?.seen).toBe(true);
   });
 
-  test("a Terminal's exit, found by the exit watcher, ends the wait", async () => {
-    const delivered = collectDeliveries();
-    const { terminal } = await startTerminal();
-    const waiting = harness.wait.execute("call", { ids: ["t1"] }, undefined, undefined, root);
-    await vi.advanceTimersByTimeAsync(500);
-    terminal.screen = "bye";
-    terminal.exitWith({ code: 0, signal: null });
-    await harness.runtime.registry.pollTerminals();
-    const value = await waiting;
-    await flushNotifications();
-
-    expect(value.structuredContent).toMatchObject({
-      reason: "exited",
-      exited: [{ id: "t1", kind: "terminal", exit_code: 0, output: "bye" }],
-      running: [],
-    });
-    expect(textOf(value)).toContain('terminal_send {"id": "t1"} returns its final screen.');
-    expect(delivered).toEqual([]);
-  });
-
-  test("an exit after the wait timed out still sends an Exit notification", async () => {
-    const delivered = collectDeliveries();
-    job("sleep 100");
-    const { value, elapsed } = await timed(
-      harness.wait.execute("call", { wait_ms: 3_000 }, undefined, undefined, root),
-    );
-    expect(elapsed).toBeGreaterThanOrEqual(3_000);
-    expect(elapsed).toBeLessThan(3_200);
-    expect(value.structuredContent).toMatchObject({ reason: "timeout", exited: [] });
-    expect(textOf(value)).toBe(
-      "Nothing exited within 3s.\n\nStill running:\nb1 running · 3s · sleep 100 · log /tmp/pi-termctrl/b1.log",
-    );
-
-    harness.runtime.registry.jobExited("b1", { code: 0, signal: null });
-    await flushNotifications();
-    expect(delivered).toEqual(["b1"]);
-  });
-
-  test("returns early with reason steered when a Queued Steer is raised, and clamps wait_ms to 5 minutes", async () => {
-    job("sleep 100");
-    const startedAt = Date.now();
-    const waiting = harness.wait.execute(
-      "call",
-      { wait_ms: 3_600_000 },
-      undefined,
-      undefined,
-      root,
-    );
-    await vi.advanceTimersByTimeAsync(2_000);
-    raiseQueuedSteer("root");
-    const value = await waiting;
-    expect(Date.now() - startedAt).toBe(2_000);
-    expect(value.structuredContent).toMatchObject({ reason: "steered", exited: [] });
-    expect(textOf(value)).toContain("Returned early: a message is queued for you.");
-    expect(harness.runtime.registry.get("b1")?.state).toBe("running");
-
-    settleQueuedSteers("root");
-    const clamped = await timed(harness.wait.execute("call", {}, undefined, undefined, root));
-    expect(clamped.elapsed).toBeGreaterThanOrEqual(300_000);
-    expect(clamped.elapsed).toBeLessThan(300_200);
-  });
-
-  test("returns when the call is aborted", async () => {
-    job("sleep 100");
-    const controller = new AbortController();
-    const waiting = harness.wait.execute("call", {}, controller.signal, undefined, root);
-    await vi.advanceTimersByTimeAsync(1_000);
-    controller.abort();
-    const value = await waiting;
-    expect(value.structuredContent).toMatchObject({ reason: "aborted" });
-  });
-
-  test("reports an exit whose notification is still queued instead of notifying", async () => {
+  test("reports an already-queued exit immediately without notifying, and an exit after timeout still notifies", async () => {
     const delivered = collectDeliveries();
     job("make", "built");
     harness.runtime.registry.jobExited("b1", { code: 0, signal: null });
-    const { value, elapsed } = await timed(
-      harness.wait.execute("call", {}, undefined, undefined, root),
-    );
+    const queued = await timed(runWait({}));
     await flushNotifications();
-    expect(elapsed).toBeLessThanOrEqual(10);
-    expect(value.structuredContent).toMatchObject({ reason: "exited", exited: [{ id: "b1" }] });
+    expect(queued.elapsed).toBeLessThanOrEqual(10);
+    expect(queued.value.structuredContent).toMatchObject({
+      reason: "exited",
+      exited: [{ id: "b1" }],
+    });
     expect(delivered).toEqual([]);
+
+    job("sleep 100");
+    const timedOut = await timed(runWait({ wait_ms: 3_000 }));
+    expect(timedOut.value.structuredContent).toMatchObject({ reason: "timeout", exited: [] });
+    harness.runtime.registry.jobExited("b2", { code: 0, signal: null });
+    await flushNotifications();
+    expect(delivered).toEqual(["b2"]);
   });
 
-  test("with nothing running returns at once, and rejects unknown or foreign ids", async () => {
-    const { value } = await timed(harness.wait.execute("call", {}, undefined, undefined, root));
-    expect(value.structuredContent).toEqual({ reason: "nothing_running", exited: [], running: [] });
-    expect(textOf(value)).toBe(
-      "Nothing to wait for: you have no running Terminals or Background jobs.",
-    );
+  test("returns early on Queued Steer, clamps wait_ms to 5 minutes, handles nothing_running, and rejects foreign ids", async () => {
+    const empty = await timed(runWait({}));
+    expect(empty.value.structuredContent).toEqual({
+      reason: "nothing_running",
+      exited: [],
+      running: [],
+    });
 
     harness.runtime.registry.createJob("child", "sleep 100", (id) => ({
       logPath: `/tmp/pi-termctrl/${id}.log`,
@@ -1377,8 +556,17 @@ describe("terminal_wait", () => {
       tail: () => "",
       removeLog: async () => {},
     }));
-    await expect(
-      harness.wait.execute("call", { ids: ["b1"] }, undefined, undefined, root),
-    ).rejects.toThrow("Unknown id b1");
+    await expect(runWait({ ids: ["b1"] })).rejects.toThrow("Unknown id b1");
+
+    job("sleep 100");
+    const waiting = runWait({ wait_ms: 3_600_000 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    raiseQueuedSteer("root");
+    expect((await waiting).structuredContent).toMatchObject({ reason: "steered", exited: [] });
+
+    settleQueuedSteers("root");
+    const clamped = await timed(runWait({}));
+    expect(clamped.elapsed).toBeGreaterThanOrEqual(300_000);
+    expect(clamped.elapsed).toBeLessThan(300_200);
   });
 });

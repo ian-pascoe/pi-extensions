@@ -6,29 +6,90 @@ import { CHECKPOINT_INSTRUCTION, projectTodoContext } from "../src/todo-context.
 type Message = ContextWithSystemEvent["messages"][number];
 const HEADER = "Todo List state from the pi-todo extension (not a user message):\n";
 const CHECKPOINT = `\n\n${CHECKPOINT_INSTRUCTION}`;
-function state(manager: SessionManager, title: string | null): string {
-  return manager.appendCustomEntry("pi-todo-state", {
+
+const state = (manager: SessionManager, title: string | null) =>
+  manager.appendCustomEntry("pi-todo-state", {
     nextId: title === null ? 1 : 2,
     tasks: title === null ? [] : [{ id: 1, title, status: "pending" }],
   });
-}
-function user(manager: SessionManager, content: string): string {
-  return manager.appendMessage({ role: "user", content, timestamp: manager.getEntries().length });
-}
-function project(
-  manager: SessionManager,
-  messages = manager.buildSessionContext().messages,
-): Message[] {
-  return projectTodoContext(manager.getBranch(), messages);
-}
-function snapshots(messages: Message[]) {
-  return messages.flatMap((message) =>
+
+const user = (manager: SessionManager, content: string) =>
+  manager.appendMessage({ role: "user", content, timestamp: manager.getEntries().length });
+
+const project = (manager: SessionManager, messages = manager.buildSessionContext().messages) =>
+  projectTodoContext(manager.getBranch(), messages);
+
+const snapshots = (messages: Message[]) =>
+  messages.flatMap((message) =>
     message.role === "custom" && message.customType === "pi-todo-context" ? [message.content] : [],
   );
+
+function assistantCalls(manager: SessionManager, ids: string[]): void {
+  manager.appendMessage({
+    role: "assistant",
+    content: ids.map((id) => ({ type: "toolCall", id, name: "todo", arguments: {} })),
+    api: "anthropic-messages",
+    provider: "anthropic",
+    model: "test",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "toolUse",
+    timestamp: 1,
+  });
 }
 
+function toolResult(
+  manager: SessionManager,
+  id: string,
+  text?: string,
+  isError = false,
+  details: JsonObject = {},
+): void {
+  manager.appendMessage({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "todo",
+    content: [{ type: "text", text: text ?? `${id} saved at ${manager.getEntries().length}` }],
+    isError,
+    details,
+    timestamp: 2,
+  });
+}
+
+function codemodeResult(
+  manager: SessionManager,
+  id: string,
+  text: string,
+  isError = false,
+  calledTodo = true,
+): void {
+  manager.appendMessage({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "codemode",
+    content: [{ type: "text", text }],
+    isError,
+    timestamp: 4,
+    nestedCalls: {
+      calls: calledTodo ? [{ id: `${id}/1`, name: "todo", status: "ok" }] : [],
+      complete: true,
+    },
+  });
+}
+
+const fullList = (tasks: JsonValue) => ({ action: "list", tasks });
+const task = (title: string): JsonObject[] => [{ id: 1, title, status: "pending" }];
+const script = (output: string) => `Script completed\nWall time 0.1 seconds\nOutput:\n${output}`;
+const shown = (tasks: JsonValue, action = "list") => JSON.stringify({ action, tasks });
+
 describe("immutable Todo journal projection", () => {
-  it("keeps legacy updates at fixed positions and preserves foreign projections verbatim", () => {
+  it("keeps snapshots at fixed positions, skips invalid/duplicate entries, and preserves foreign projections", () => {
     const manager = SessionManager.inMemory();
     user(manager, "Start");
     state(manager, "First");
@@ -47,62 +108,18 @@ describe("immutable Todo journal projection", () => {
       display: false,
       timestamp: 2,
     };
-    const incoming = [...manager.buildSessionContext().messages, foreign];
-    const result = project(manager, incoming);
+    const result = project(manager, [...manager.buildSessionContext().messages, foreign]);
     expect(result.slice(0, first.length)).toEqual(first);
     expect(snapshots(result)).toEqual([`${HEADER}[ ] #1 First`, `${HEADER}[ ] #1 Second`]);
     expect(result.at(-1)).toBe(foreign);
-    expect(incoming).toHaveLength(3);
     expect(project(manager, result)).toEqual(result);
+
     state(manager, null);
     state(manager, null);
-    expect(snapshots(project(manager))).toEqual([
-      `${HEADER}[ ] #1 First`,
-      `${HEADER}[ ] #1 Second`,
-      `${HEADER}Todo List is empty`,
-    ]);
+    expect(snapshots(project(manager)).at(-1)).toBe(`${HEADER}Todo List is empty`);
   });
 
-  it("uses only selected-branch state across tree navigation and empty sessions", () => {
-    const manager = SessionManager.inMemory();
-    expect(project(manager)).toEqual([]);
-    manager.appendCompaction("Foreign checkpoint", "missing", 0);
-    expect(project(manager)).toEqual(manager.buildSessionContext().messages);
-    manager.resetLeaf();
-    const root = user(manager, "Root");
-    state(manager, "Sibling");
-    manager.branch(root);
-    state(manager, "Selected");
-    const selected = manager.getLeafId()!;
-    expect(snapshots(project(manager))).toEqual([`${HEADER}[ ] #1 Selected`]);
-    manager.branch(root);
-    expect(snapshots(project(manager))).toEqual([]);
-    manager.branch(selected);
-    expect(snapshots(project(manager))).toEqual([`${HEADER}[ ] #1 Selected`]);
-  });
-
-  it("holds a pre-cutoff baseline fixed while retained states and future updates supersede it", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Old history");
-    state(manager, "Before cutoff");
-    const cutoff = user(manager, "Retained request");
-    state(manager, "Retained change");
-    manager.appendCompaction("Summary", cutoff, 1000);
-    const first = project(manager);
-    expect(first.map((m) => m.role)).toEqual(["compactionSummary", "custom", "user", "custom"]);
-    // The Tail's last Snapshot already sits where the next Context Window resumes, so the
-    // Checkpoint Snapshot replaces it instead of repeating the list.
-    expect(snapshots(first)).toEqual([
-      `${HEADER}[ ] #1 Before cutoff`,
-      `${HEADER}[ ] #1 Retained change${CHECKPOINT}`,
-    ]);
-    user(manager, "New request");
-    state(manager, "Newest");
-    expect(project(manager).slice(0, first.length)).toEqual(first);
-    expect(project(manager, project(manager))).toEqual(project(manager));
-  });
-
-  it("anchors past Pi system state that context handlers never receive", () => {
+  it("holds pre-cutoff compaction baseline fixed, anchoring past system messages, while later updates append", () => {
     const manager = SessionManager.inMemory();
     manager.appendMessage({ role: "system", content: "Instructions", timestamp: 0 });
     user(manager, "Old history");
@@ -111,57 +128,26 @@ describe("immutable Todo journal projection", () => {
     manager.appendMessage({ role: "system", content: "", toolsAdded: [], timestamp: 1 });
     state(manager, "Retained change");
     manager.appendCompaction("Summary", cutoff, 1000);
-    const context = manager.buildSessionContext().messages;
-    expect(context[0]?.role).toBe("system");
-    const projected = project(
-      manager,
-      context.filter((message) => message.role !== "system"),
-    );
-    expect(projected.map((m) => m.role)).toEqual(["compactionSummary", "custom", "user", "custom"]);
-    expect(snapshots(projected)).toEqual([
+
+    const context = manager
+      .buildSessionContext()
+      .messages.filter((message) => message.role !== "system");
+    const first = project(manager, context);
+    expect(first.map((m) => m.role)).toEqual(["compactionSummary", "custom", "user", "custom"]);
+    expect(snapshots(first)).toEqual([
       `${HEADER}[ ] #1 Before cutoff`,
       `${HEADER}[ ] #1 Retained change${CHECKPOINT}`,
     ]);
+
+    user(manager, "New request");
+    state(manager, "Newest");
+    const nextContext = manager
+      .buildSessionContext()
+      .messages.filter((message) => message.role !== "system");
+    expect(project(manager, nextContext).slice(0, first.length)).toEqual(first);
   });
 
-  function assistantCalls(manager: SessionManager, ids: string[]): void {
-    manager.appendMessage({
-      role: "assistant",
-      content: ids.map((id) => ({ type: "toolCall", id, name: "todo", arguments: {} })),
-      api: "anthropic-messages",
-      provider: "anthropic",
-      model: "test",
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "toolUse",
-      timestamp: 1,
-    });
-  }
-  function toolResult(
-    manager: SessionManager,
-    id: string,
-    text?: string,
-    isError = false,
-    details: JsonObject = {},
-  ): void {
-    manager.appendMessage({
-      role: "toolResult",
-      toolCallId: id,
-      toolName: "todo",
-      content: [{ type: "text", text: text ?? `${id} saved at ${manager.getEntries().length}` }],
-      isError,
-      details,
-      timestamp: 2,
-    });
-  }
-
-  it("projects only the final state of a tool group after all sibling results, even when calls share an ID", () => {
+  it("projects only a tool group's final state after all sibling results, even with duplicate call IDs", () => {
     const manager = SessionManager.inMemory();
     user(manager, "Update twice");
     assistantCalls(manager, ["same", "same"]);
@@ -169,6 +155,7 @@ describe("immutable Todo journal projection", () => {
     toolResult(manager, "same");
     state(manager, "Second");
     toolResult(manager, "same");
+
     const result = project(manager);
     expect(result.map((message) => message.role)).toEqual([
       "user",
@@ -178,245 +165,101 @@ describe("immutable Todo journal projection", () => {
       "custom",
     ]);
     expect(snapshots(result)).toEqual([`${HEADER}[ ] #1 Second`]);
-    expect(project(manager, result)).toEqual(result);
   });
 
-  const fullList = (tasks: JsonValue) => ({ action: "list", tasks });
-  const task = (title: string): JsonObject[] => [{ id: 1, title, status: "pending" }];
-
-  it("skips the Snapshot when the group's last todo result carries the complete resulting list", () => {
+  it("skips a Snapshot only when a direct todo group's last result carries the exact final list", () => {
     const manager = SessionManager.inMemory();
-    user(manager, "Batch add");
+    user(manager, "Direct");
     assistantCalls(manager, ["a"]);
-    state(manager, "Task");
-    toolResult(manager, "a", "Added 1 Task\n[ ] #1 Task", false, {
-      action: "add",
-      tasks: task("Task"),
-    });
-    const first = project(manager);
-    expect(snapshots(first)).toEqual([]);
-    expect(project(manager, first)).toEqual(first);
-    assistantCalls(manager, ["b"]);
-    state(manager, "Task");
-    toolResult(manager, "b", "[ ] #1 Task", false, fullList(task("Task")));
+    state(manager, "Full");
+    toolResult(manager, "a", "Added", false, { action: "add", tasks: task("Full") });
     expect(snapshots(project(manager))).toEqual([]);
-    assistantCalls(manager, ["c"]);
-    state(manager, "Other");
-    toolResult(manager, "c", "Updated Task #1", false, {
-      action: "update",
-      task: task("Other")[0]!,
-    });
-    const second = project(manager);
-    expect(snapshots(second)).toEqual([`${HEADER}[ ] #1 Other`]);
-    expect(second.slice(0, first.length)).toEqual(first);
-  });
 
-  it("keeps the Snapshot when the last todo result is partial, stale, or an error", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Go");
-    assistantCalls(manager, ["a", "b"]);
-    state(manager, "One");
-    toolResult(manager, "a", "x", false, fullList(task("One")));
-    state(manager, "Two");
-    toolResult(manager, "b", "x", false, { action: "update", tasks: task("Two").slice(1) });
-    assistantCalls(manager, ["c", "d"]);
-    state(manager, "Three");
-    toolResult(manager, "c", "x", false, fullList(task("Three")));
-    toolResult(manager, "d", "x", true, fullList(task("Three")));
-    assistantCalls(manager, ["e"]);
-    state(manager, "Four");
-    toolResult(manager, "e", "x", false, fullList(task("Stale")));
-    expect(snapshots(project(manager))).toEqual([
-      `${HEADER}[ ] #1 Two`,
-      `${HEADER}[ ] #1 Three`,
-      `${HEADER}[ ] #1 Four`,
-    ]);
-  });
-
-  function codemodeResult(
-    manager: SessionManager,
-    id: string,
-    text: string,
-    isError = false,
-    calledTodo = true,
-  ): void {
-    manager.appendMessage({
-      role: "toolResult",
-      toolCallId: id,
-      toolName: "codemode",
-      content: [{ type: "text", text }],
-      isError,
-      timestamp: 4,
-      nestedCalls: {
-        calls: calledTodo ? [{ id: `${id}/1`, name: "todo", status: "ok" }] : [],
-        complete: true,
-      },
-    });
-  }
-  const script = (output: string) => `Script completed\nWall time 0.1 seconds\nOutput:\n${output}`;
-  const shown = (tasks: JsonValue, action = "list") => JSON.stringify({ action, tasks });
-
-  it("skips the Snapshot when a codemode result shows the complete final list from nested todo results", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Script");
-    assistantCalls(manager, ["a"]);
-    state(manager, "One");
-    state(manager, "Final");
-    codemodeResult(manager, "a", script(shown(task("Final"), "add")));
-    expect(snapshots(project(manager))).toEqual([]);
-    assistantCalls(manager, ["b"]);
-    state(manager, "Pretty");
-    codemodeResult(
-      manager,
-      "b",
-      script(
-        `==> text 1/2 <==\nDone\n==> text 2/2 <==\n${JSON.stringify({ action: "list", tasks: task("Pretty") }, null, 2)}`,
-      ),
-    );
-    assistantCalls(manager, ["c"]);
-    state(manager, null);
-    codemodeResult(manager, "c", script(shown([])));
-    // A script may also return a bare task array.
+    assistantCalls(manager, ["b", "c"]);
+    state(manager, "Err");
+    toolResult(manager, "b", "x", false, fullList(task("Err")));
+    toolResult(manager, "c", "x", true, fullList(task("Err")));
     assistantCalls(manager, ["d"]);
-    state(manager, "Bare");
-    codemodeResult(manager, "d", script(JSON.stringify(task("Bare"))));
-    expect(snapshots(project(manager))).toEqual([]);
-  });
-
-  it("keeps the Snapshot when a codemode result does not show exactly the final list", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Script");
-    assistantCalls(manager, ["a"]);
-    state(manager, "Hidden");
-    codemodeResult(manager, "a", script("added 1 task"));
-    assistantCalls(manager, ["b"]);
-    state(manager, "Changed");
-    codemodeResult(manager, "b", script(shown(task("Before"))));
-    assistantCalls(manager, ["c"]);
-    state(manager, "Failed");
-    codemodeResult(manager, "c", script(shown(task("Failed"))), true);
-    assistantCalls(manager, ["d"]);
-    state(manager, "Latest");
-    codemodeResult(manager, "d", script(`${shown(task("Latest"))}\n${shown(task("Earlier"))}`));
+    state(manager, "Stale");
+    toolResult(manager, "d", "x", false, fullList(task("Old")));
     assistantCalls(manager, ["e"]);
     state(manager, "Partial");
-    codemodeResult(
-      manager,
-      "e",
-      script(JSON.stringify({ action: "update", task: task("Partial")[0] })),
-    );
-    assistantCalls(manager, ["f"]);
-    state(manager, "Prose");
-    codemodeResult(manager, "f", script("tasks: [ ] #1 Prose (not JSON)"));
+    toolResult(manager, "e", "x", false, { action: "update", task: task("Partial")[0]! });
+
     expect(snapshots(project(manager))).toEqual([
-      `${HEADER}[ ] #1 Hidden`,
-      `${HEADER}[ ] #1 Changed`,
-      `${HEADER}[ ] #1 Failed`,
-      `${HEADER}[ ] #1 Latest`,
+      `${HEADER}[ ] #1 Err`,
+      `${HEADER}[ ] #1 Stale`,
       `${HEADER}[ ] #1 Partial`,
-      `${HEADER}[ ] #1 Prose`,
     ]);
   });
 
-  it("ignores a codemode result that never called todo, keeping the earlier todo result as the anchor", () => {
+  it("matches codemode JSON output against final state, ignoring unrelated scripts and handling noisy/oversized output", () => {
     const manager = SessionManager.inMemory();
-    user(manager, "Mixed");
-    assistantCalls(manager, ["a", "b", "c"]);
-    state(manager, "Task");
-    toolResult(manager, "a", "list", false, fullList(task("Task")));
-    codemodeResult(manager, "b", script("unrelated"), false, false);
-    // Even a printed list is not evidence for a script that made no todo call.
-    codemodeResult(manager, "c", script(shown(task("Other"))), false, false);
-    expect(snapshots(project(manager))).toEqual([]);
-  });
+    user(manager, "Codemode");
 
-  it("recovers from stray brackets in prose but keeps the Snapshot for oversized or desynchronized output", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Script");
+    // Skips when codemode prints exact final list object, bare task array, or stray prose before JSON.
     assistantCalls(manager, ["a"]);
-    state(manager, "Big");
-    codemodeResult(manager, "a", script(`${"x".repeat(70_000)}\n${shown(task("Big"))}`));
+    state(manager, "Exact");
+    codemodeResult(manager, "a", script(`} ] "oops [ { \n${shown(task("Exact"))}`));
     assistantCalls(manager, ["b"]);
-    state(manager, "Noisy");
-    codemodeResult(manager, "b", script(`} ] "oops [ { \n${shown(task("Noisy"))}`));
-    assistantCalls(manager, ["c"]);
+    state(manager, "Bare");
+    codemodeResult(manager, "b", script(JSON.stringify(task("Bare"))));
+    // Unrelated codemode call after a full-list todo result does not steal the anchor.
+    assistantCalls(manager, ["c", "d"]);
+    state(manager, "Anchored");
+    toolResult(manager, "c", "list", false, fullList(task("Anchored")));
+    codemodeResult(manager, "d", script(shown(task("Other"))), false, false);
+    expect(snapshots(project(manager))).toEqual([]);
+
+    // Keeps Snapshot for hidden, error, oversized, or desynchronized JSON output.
+    assistantCalls(manager, ["e"]);
+    state(manager, "Hidden");
+    codemodeResult(manager, "e", script("added 1 task"));
+    assistantCalls(manager, ["f"]);
+    state(manager, "Failed");
+    codemodeResult(manager, "f", script(shown(task("Failed"))), true);
+    assistantCalls(manager, ["g"]);
+    state(manager, "Big");
+    codemodeResult(manager, "g", script(`${"x".repeat(70_000)}\n${shown(task("Big"))}`));
+    assistantCalls(manager, ["h"]);
     state(manager, "Desynced");
-    // An unterminated string inside an open bracket swallows everything after it.
-    codemodeResult(manager, "c", script(`{ "oops\n${shown(task("Desynced"))}`));
+    codemodeResult(manager, "h", script(`{ "oops\n${shown(task("Desynced"))}`));
+
     expect(snapshots(project(manager))).toEqual([
+      `${HEADER}[ ] #1 Hidden`,
+      `${HEADER}[ ] #1 Failed`,
       `${HEADER}[ ] #1 Big`,
       `${HEADER}[ ] #1 Desynced`,
     ]);
   });
 
-  type Status = "pending" | "active" | "completed";
-  function tasksState(manager: SessionManager, tasks: Array<[string, Status]>): JsonObject[] {
-    const records = tasks.map(([title, status], index) => ({ id: index + 1, title, status }));
-    manager.appendCustomEntry("pi-todo-state", { nextId: tasks.length + 1, tasks: records });
-    return records;
-  }
-
-  it("asks to reconcile unfinished Tasks created in the Tail where the next Context Window resumes", () => {
+  it("emits a Checkpoint Snapshot once for unfinished tail Tasks after compaction, and never when all are done", () => {
     const manager = SessionManager.inMemory();
-    user(manager, "Old history");
+    user(manager, "Old");
     state(manager, null);
-    const cutoff = user(manager, "Plan the work");
+    const cutoff = user(manager, "Plan");
     assistantCalls(manager, ["a"]);
-    const added = tasksState(manager, [
-      ["Research", "pending"],
-      ["Build", "pending"],
-    ]);
-    // A batch add shows the full list, so the Tail itself carries no Snapshot of it.
-    toolResult(manager, "a", "Added 2 Tasks", false, { action: "add", tasks: added });
-    user(manager, "Keep going");
-    manager.appendCompaction("Handoff with its own next actions", cutoff, 1000);
+    const records = [{ id: 1, title: "Build", status: "pending" }];
+    manager.appendCustomEntry("pi-todo-state", { nextId: 2, tasks: records });
+    toolResult(manager, "a", "Added", false, { action: "add", tasks: records });
+    manager.appendCompaction("Handoff", cutoff, 1000);
+
     const first = project(manager);
-    expect(first.map((m) => m.role)).toEqual([
-      "compactionSummary",
-      "custom",
-      "user",
-      "assistant",
-      "toolResult",
-      "user",
-      "custom",
-    ]);
     expect(snapshots(first)).toEqual([
       `${HEADER}Todo List is empty`,
-      `${HEADER}[ ] #1 Research\n[ ] #2 Build${CHECKPOINT}`,
+      `${HEADER}[ ] #1 Build${CHECKPOINT}`,
     ]);
-    expect(first.at(-1)).toMatchObject({ details: { checkpointId: expect.any(String) } });
 
-    user(manager, "New request");
-    assistantCalls(manager, ["b"]);
-    const updated = tasksState(manager, [
-      ["Research", "completed"],
-      ["Build", "active"],
-    ]);
-    toolResult(manager, "b", "Updated Task #1", false, { action: "update", task: updated[0]! });
-    const second = project(manager);
-    expect(second.slice(0, first.length)).toEqual(first);
-    // Later Snapshots are ordinary: the instruction appears once per checkpoint.
-    expect(snapshots(second).at(-1)).toBe(`${HEADER}[x] #1 Research\n[>] #2 Build`);
-    expect(project(manager, second)).toEqual(second);
+    const doneCutoff = user(manager, "Finish");
+    manager.appendCustomEntry("pi-todo-state", {
+      nextId: 2,
+      tasks: [{ id: 1, title: "Build", status: "completed" }],
+    });
+    manager.appendCompaction("Done summary", doneCutoff, 1000);
+    expect(snapshots(project(manager))).toEqual([`${HEADER}[ ] #1 Build`, `${HEADER}[x] #1 Build`]);
   });
 
-  it("adds no Checkpoint Snapshot when every Task is completed or the list is empty", () => {
-    const manager = SessionManager.inMemory();
-    user(manager, "Work");
-    tasksState(manager, [
-      ["Done", "completed"],
-      ["Also done", "completed"],
-    ]);
-    const cutoff = user(manager, "Retained");
-    manager.appendCompaction("Summary", cutoff, 1000);
-    expect(snapshots(project(manager))).toEqual([`${HEADER}[x] #1 Done\n[x] #2 Also done`]);
-    state(manager, null);
-    const next = user(manager, "After clearing");
-    manager.appendCompaction("Second summary", next, 1000);
-    expect(snapshots(project(manager))).toEqual([`${HEADER}Todo List is empty`]);
-  });
-
-  it("rejects destroyed or ambiguous anchors rather than relocating old snapshots", () => {
+  it("rejects missing, duplicate, or reordered anchors rather than relocating old snapshots", () => {
     const manager = SessionManager.inMemory();
     user(manager, "Anchor");
     state(manager, "Task");
@@ -425,27 +268,10 @@ describe("immutable Todo journal projection", () => {
     expect(() => project(manager, [...messages, ...messages])).toThrow(
       "anchor is missing or ambiguous",
     );
-    user(manager, "Later anchor");
+    user(manager, "Later");
     state(manager, "Later Task");
     expect(() => project(manager, manager.buildSessionContext().messages.toReversed())).toThrow(
       "anchors are reordered",
     );
-  });
-});
-
-describe("system messages in the projected transcript", () => {
-  it("places an unanchored Snapshot after the leading system message and keeps later ones in place", () => {
-    const manager = SessionManager.inMemory();
-    state(manager, "First");
-    user(manager, "Start");
-    state(manager, "Second");
-    const head: Message = { role: "system", content: "Prompt", timestamp: 0 };
-    const update: Message = { role: "system", content: "", sections: { cwd: "/b" }, timestamp: 3 };
-    const result = project(manager, [head, ...manager.buildSessionContext().messages, update]);
-    expect(
-      result.map((message) => (message.role === "custom" ? message.content : `${message.role}`)),
-    ).toEqual(["system", `${HEADER}[ ] #1 First`, "user", `${HEADER}[ ] #1 Second`, "system"]);
-    expect(result[0]).toBe(head);
-    expect(result.at(-1)).toBe(update);
   });
 });

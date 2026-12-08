@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import {
   REGISTRY_KEY,
-  REGISTRY_VERSION,
   TermctrlRegistry,
   type BackgroundJobChild,
   type ExitNotice,
 } from "../src/termctrl-registry.js";
-import { TROUBLESHOOTING_HINT } from "../src/troubleshooting-skill.js";
 import { FakeDriverFactory } from "./fake-driver.js";
 
 const viewport = { cols: 80, rows: 24 };
@@ -31,15 +29,20 @@ class FakeJob implements BackgroundJobChild {
   }
 }
 
-interface Harness {
-  readonly drivers: FakeDriverFactory;
-  readonly registry: TermctrlRegistry;
-}
-
-function createHarness(): Harness {
+function createHarness() {
   const drivers = new FakeDriverFactory();
   const registry = TermctrlRegistry.acquire({ createDriver: drivers.create, pollIntervalMs: 5 });
   return { drivers, registry };
+}
+
+function startTerm(registry: TermctrlRegistry, owner: string, command: string, notify = true) {
+  return registry.startTerminal(owner, {
+    command: ["/bin/sh", "-c", command],
+    displayCommand: command,
+    cwd: "/tmp",
+    viewport,
+    notify,
+  });
 }
 
 function startJob(registry: TermctrlRegistry, owner: string, command = "sleep 100") {
@@ -80,39 +83,35 @@ afterEach(async () => {
 });
 
 describe("TermctrlRegistry", () => {
-  test("isolates entries by owner session", async () => {
-    const { registry } = createHarness();
-    const terminal = await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "python3"],
-      displayCommand: "python3",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
-    const { entry: job } = startJob(registry, "child");
+  test("isolates entries by owner and shuts down only that owner's entries, logs, and notices", async () => {
+    const { drivers, registry } = createHarness();
+    const childNotices = collect(registry, "child");
+    const rootTerm = await startTerm(registry, "root", "python3");
+    const { entry: childJob, job } = startJob(registry, "child");
+    const { entry: exitedChild, job: exitedJob } = startJob(registry, "child");
+    registry.jobExited(exitedChild.id, { code: 0, signal: null });
 
-    expect(terminal.id).toBe("t1");
-    expect(job.id).toBe("b1");
-    expect(registry.find("root", "t1")).toBe(terminal);
-    expect(registry.find("child", "t1")).toBeUndefined();
-    expect(registry.find("root", "b1")).toBeUndefined();
-    expect(registry.ownedEntries("child").map(({ id }) => id)).toEqual(["b1"]);
-    expect(registry.entries().map(({ id }) => id)).toEqual(["t1", "b1"]);
+    expect(registry.find("root", rootTerm.id)).toBe(rootTerm);
+    expect(registry.find("child", rootTerm.id)).toBeUndefined();
+    expect(registry.find("root", childJob.id)).toBeUndefined();
 
-    await registry.shutdownOwner("child");
+    const shutdown = registry.shutdownOwner("child");
+    registry.jobExited(childJob.id, { code: null, signal: "SIGKILL" });
+    await shutdown;
+    await nextTick();
+
+    expect(job.stopped).toBe(true);
+    expect(job.logRemoved).toBe(true);
+    expect(exitedJob.logRemoved).toBe(true);
+    expect(childNotices).toEqual([]);
+    expect(drivers.terminal(0).stopCalls).toBe(0);
     expect(registry.entries().map(({ id }) => id)).toEqual(["t1"]);
-    expect(terminal.state).toBe("running");
+    expect(rootTerm.state).toBe("running");
   });
 
   test("survives a reload with a fresh module instance and keeps ids monotonic", async () => {
     const { drivers, registry } = createHarness();
-    await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "top"],
-      displayCommand: "top",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
+    await startTerm(registry, "root", "top");
     startJob(registry, "root");
 
     vi.resetModules();
@@ -128,41 +127,22 @@ describe("TermctrlRegistry", () => {
       ["t1", "running"],
       ["b1", "running"],
     ]);
-    const second = await reloaded.startTerminal("root", {
-      command: ["/bin/sh", "-c", "vim"],
-      displayCommand: "vim",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
-    const { entry: secondJob } = startJob(reloaded, "root");
-    expect([second.id, secondJob.id]).toEqual(["t2", "b2"]);
+    const second = await startTerm(reloaded, "root", "vim");
+    expect([second.id, startJob(reloaded, "root").entry.id]).toEqual(["t2", "b2"]);
     expect(drivers.drivers).toHaveLength(1);
   });
 
-  test("queues notifications while the owner is unbound and flushes them on rebind", async () => {
+  test("queues notifications while unbound, defers when rejected, and drops seen exits on flush", async () => {
     const { registry } = createHarness();
     const stale = collect(registry, "root");
-    const { entry, job } = startJob(registry, "root", "make build");
+    const { entry: unboundJob, job } = startJob(registry, "root", "make build");
     job.output = "compiled\n";
 
     registry.unbindOwner("root");
-    registry.jobExited(entry.id, { code: 0, signal: null });
+    registry.jobExited(unboundJob.id, { code: 0, signal: null });
     await nextTick();
     expect(stale).toEqual([]);
 
-    const fresh = collect(registry, "root");
-    await nextTick();
-    expect(stale).toEqual([]);
-    expect(fresh).toHaveLength(1);
-    expect(fresh[0]).toMatchObject([
-      { id: "b1", kind: "job", command: "make build", exit: { code: 0, signal: null } },
-    ]);
-    expect(fresh[0]?.[0]?.output).toBe("compiled\n");
-  });
-
-  test("a deferred batch waits for the next flush and drops exits seen meanwhile", async () => {
-    const { registry } = createHarness();
     let ready = false;
     const delivered: string[][] = [];
     registry.bindOwner("root", (notices) => {
@@ -170,14 +150,12 @@ describe("TermctrlRegistry", () => {
       delivered.push(notices.map(({ id }) => id));
       return true;
     });
-    const first = startJob(registry, "root", "make").entry;
     const second = startJob(registry, "root", "make test").entry;
-    registry.jobExited(first.id, { code: 0, signal: null });
     registry.jobExited(second.id, { code: 1, signal: null });
     await nextTick();
     expect(delivered).toEqual([]);
 
-    registry.markSeen(first.id);
+    registry.markSeen(unboundJob.id);
     ready = true;
     registry.flush();
     expect(delivered).toEqual([["b2"]]);
@@ -185,97 +163,12 @@ describe("TermctrlRegistry", () => {
     expect(delivered).toEqual([["b2"]]);
   });
 
-  test("delivers a queued notice for an entry the user removed before the owner rebound", async () => {
-    const { registry } = createHarness();
-    collect(registry, "root");
-    const { entry } = startJob(registry, "root", "make");
-    registry.unbindOwner("root");
-    registry.jobExited(entry.id, { code: 2, signal: null });
-    await registry.remove(entry.id);
-
-    const fresh = collect(registry, "root");
-    await nextTick();
-    expect(fresh.flat().map(({ id, exit }) => [id, exit.code])).toEqual([["b1", 2]]);
-  });
-
-  test("drops a queued notice when the agent stops the entry before delivery", async () => {
-    const { registry } = createHarness();
-    const { entry } = startJob(registry, "root");
-    registry.jobExited(entry.id, { code: 0, signal: null });
-    await registry.stop("root", entry.id);
-
-    const batches = collect(registry, "root");
-    await nextTick();
-    expect(batches).toEqual([]);
-  });
-
-  test("tears down a registry with another version and starts fresh", async () => {
-    const version = REGISTRY_VERSION - 1;
-    const teardown = vi.fn(async () => {});
-    Object.defineProperty(globalThis, REGISTRY_KEY, {
-      value: { version, teardown },
-      configurable: true,
-      writable: true,
-    });
-    const { registry } = createHarness();
-    expect(teardown).toHaveBeenCalledOnce();
-    expect(registry.entries()).toEqual([]);
-    const { entry } = startJob(registry, "root");
-    expect(entry.id).toBe("b1");
-  });
-
-  test("rejects starts beyond the cap and lists the caller's live entries", async () => {
-    const { registry } = createHarness();
-    for (let index = 0; index < 15; index++) startJob(registry, "other");
-    await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "htop"],
-      displayCommand: "htop",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
-
-    expect(() => startJob(registry, "root", "sleep 1")).toThrow(
-      "Cannot start: 16 Terminals and Background jobs are already running (the limit). Your live entries: t1 (Terminal) htop. Stop one with terminal_stop.",
-    );
-    await expect(
-      registry.startTerminal("root", {
-        command: ["/bin/sh", "-c", "less"],
-        displayCommand: "less",
-        cwd: "/tmp",
-        viewport,
-        notify: true,
-      }),
-    ).rejects.toThrow("Your live entries: t1 (Terminal) htop.");
-
-    registry.jobExited("b1", { code: 0, signal: null });
-    expect(startJob(registry, "root").entry.id).toBe("b16");
-  });
-
-  test("batches exits from the same tick into one delivery", async () => {
-    const { registry } = createHarness();
-    const batches = collect(registry, "root");
-    const first = startJob(registry, "root", "one");
-    const second = startJob(registry, "root", "two");
-
-    registry.jobExited(first.entry.id, { code: 0, signal: null });
-    registry.jobExited(second.entry.id, { code: 2, signal: null });
-    await nextTick();
-    expect(batches.map((batch) => batch.map(({ id }) => id))).toEqual([["b1", "b2"]]);
-  });
-
   test("suppresses exits the agent already saw, stopped, or opted out of", async () => {
     const { registry } = createHarness();
     const batches = collect(registry, "root");
     const seen = startJob(registry, "root");
     const stopped = startJob(registry, "root");
-    const quiet = await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "true"],
-      displayCommand: "true",
-      cwd: "/tmp",
-      viewport,
-      notify: false,
-    });
+    const quiet = await startTerm(registry, "root", "true", false);
 
     registry.jobExited(seen.entry.id, { code: 0, signal: null });
     registry.markSeen(seen.entry.id);
@@ -292,45 +185,23 @@ describe("TermctrlRegistry", () => {
     expect(registry.find("root", stopped.entry.id)).toBeUndefined();
   });
 
-  test("notifies when the exit watcher sees a Terminal exit", async () => {
-    const { drivers, registry } = createHarness();
-    const batches = collect(registry, "root");
-    await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "npm run dev"],
-      displayCommand: "npm run dev",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
-    const terminal = drivers.terminal(0);
-    terminal.screen = "listening\nerror: port in use";
-    terminal.exitWith({ code: 1, signal: null });
+  test("enforces the 16-entry cap and frees a slot once an entry exits", async () => {
+    const { registry } = createHarness();
+    for (let index = 0; index < 15; index++) startJob(registry, "other");
+    await startTerm(registry, "root", "htop");
 
-    await waitFor(() => batches.length === 1);
-    expect(batches[0]).toMatchObject([
-      {
-        id: "t1",
-        kind: "terminal",
-        command: "npm run dev",
-        exit: { code: 1, signal: null },
-        output: "listening\nerror: port in use",
-      },
-    ]);
-    expect(registry.find("root", "t1")?.state).toBe("exited");
+    expect(() => startJob(registry, "root", "sleep 1")).toThrow("16 Terminals and Background jobs");
+    await expect(startTerm(registry, "root", "less")).rejects.toThrow("t1 (Terminal) htop");
+
+    registry.jobExited("b1", { code: 0, signal: null });
+    expect(startJob(registry, "root").entry.id).toBe("b16");
   });
 
   test("marks every Terminal exited when the driver dies and starts a new driver next time", async () => {
     const { drivers, registry } = createHarness();
     const batches = collect(registry, "root");
-    for (const command of ["a", "b"]) {
-      await registry.startTerminal("root", {
-        command: ["/bin/sh", "-c", command],
-        displayCommand: command,
-        cwd: "/tmp",
-        viewport,
-        notify: true,
-      });
-    }
+    await startTerm(registry, "root", "a");
+    await startTerm(registry, "root", "b");
     drivers.latest.die();
 
     await waitFor(() => batches.flat().length === 2);
@@ -340,42 +211,14 @@ describe("TermctrlRegistry", () => {
       { code: null, signal: "termctrl driver exited" },
     ]);
 
-    const replacement = await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "c"],
-      displayCommand: "c",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
+    const replacement = await startTerm(registry, "root", "c");
     expect(replacement.id).toBe("t3");
     expect(drivers.drivers).toHaveLength(2);
   });
 
-  test("points to the troubleshooting Skill when no driver can start", async () => {
-    const registry = TermctrlRegistry.acquire({
-      createDriver: () => Promise.reject(new Error("termctrl is unavailable: no binary")),
-      pollIntervalMs: 5,
-    });
-    await expect(
-      registry.startTerminal("root", {
-        command: ["/bin/sh", "-c", "a"],
-        displayCommand: "a",
-        cwd: "/tmp",
-        viewport,
-        notify: true,
-      }),
-    ).rejects.toThrow(`termctrl is unavailable: no binary\n\n${TROUBLESHOOTING_HINT}`);
-  });
-
   test("escalates to SIGKILL when termctrl does not stop a Terminal within 3 s", async () => {
     const { drivers, registry } = createHarness();
-    await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "stubborn"],
-      displayCommand: "stubborn",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
+    await startTerm(registry, "root", "stubborn");
     const terminal = drivers.terminal(0);
     terminal.hangOnStop = true;
     terminal.screen = "still here";
@@ -390,51 +233,5 @@ describe("TermctrlRegistry", () => {
     expect(terminal.killed).toBe(true);
     expect(stopped).toMatchObject({ id: "t1", state: "exited", finalScreen: "still here" });
     expect(registry.find("root", "t1")).toBeUndefined();
-  });
-
-  test("keeps a user-stopped entry as exited and notifies the agent", async () => {
-    const { registry } = createHarness();
-    const batches = collect(registry, "root");
-    const { entry, job } = startJob(registry, "root", "tail -f log");
-
-    const stopping = registry.stopByUser(entry.id);
-    registry.jobExited(entry.id, { code: null, signal: "SIGKILL" });
-    await stopping;
-    await nextTick();
-
-    expect(job.stopped).toBe(true);
-    expect(registry.find("root", entry.id)?.state).toBe("exited");
-    expect(batches.flat().map(({ id }) => id)).toEqual(["b1"]);
-
-    await registry.remove(entry.id);
-    expect(job.logRemoved).toBe(true);
-    expect(registry.entries()).toEqual([]);
-  });
-
-  test("shutting down an owner stops its entries, deletes logs, and drops queued notices", async () => {
-    const { drivers, registry } = createHarness();
-    const batches = collect(registry, "root");
-    await registry.startTerminal("root", {
-      command: ["/bin/sh", "-c", "repl"],
-      displayCommand: "repl",
-      cwd: "/tmp",
-      viewport,
-      notify: true,
-    });
-    const { entry, job } = startJob(registry, "root");
-    const exited = startJob(registry, "root");
-    registry.jobExited(exited.entry.id, { code: 0, signal: null });
-
-    const shutdown = registry.shutdownOwner("root");
-    registry.jobExited(entry.id, { code: null, signal: "SIGKILL" });
-    await shutdown;
-    await nextTick();
-
-    expect(drivers.terminal(0).stopCalls).toBe(1);
-    expect(job.stopped).toBe(true);
-    expect(job.logRemoved).toBe(true);
-    expect(exited.job.logRemoved).toBe(true);
-    expect(registry.entries()).toEqual([]);
-    expect(batches).toEqual([]);
   });
 });

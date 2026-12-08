@@ -22,7 +22,6 @@ import {
   SettingsManager,
   type AgentSession,
   type ExtensionFactory,
-  type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { recordToolOutputs } from "@ian-pascoe/pi-utils/tool-testing";
 import {
@@ -38,11 +37,6 @@ export interface CapturedTurn {
   readonly tools: Tool[];
   readonly messages: Message[];
 }
-
-/** Scripted model step: a fixed message or one computed from the turn's transcript. */
-export type ScriptedResponse =
-  | AssistantMessage
-  | { readonly respond: (messages: readonly Message[]) => AssistantMessage };
 
 /** JSON written to the fixture's global `settings.json`. */
 export type SettingsJson =
@@ -66,7 +60,6 @@ export interface SdkFixtureOptions {
   /** Wrap the Termctrl factory, for example to compare against an unannotated registration. */
   readonly transformTermctrl?: ((factory: ExtensionFactory) => ExtensionFactory) | undefined;
   readonly extraFactories?: readonly ExtensionFactory[];
-  readonly mode?: "rpc" | "print";
   /** Load Pi's built-in `codemode` extension and activate its tool. */
   readonly codemode?: boolean;
 }
@@ -75,9 +68,7 @@ export interface SdkFixture {
   readonly session: AgentSession;
   readonly cwd: string;
   readonly turns: CapturedTurn[];
-  readonly responses: ScriptedResponse[];
-  readonly notifications: string[];
-  readonly statuses: (string | undefined)[];
+  readonly responses: AssistantMessage[];
 }
 
 type InlineExtension = NonNullable<
@@ -179,7 +170,7 @@ export async function createSdkFixture(options: SdkFixtureOptions = {}): Promise
   });
 
   const turns: CapturedTurn[] = [];
-  const responses: ScriptedResponse[] = [];
+  const responses: AssistantMessage[] = [];
   session.agent.streamFunction = (currentModel, context, requestOptions) => {
     requestOptions?.signal?.throwIfAborted();
     turns.push({
@@ -193,9 +184,8 @@ export async function createSdkFixture(options: SdkFixtureOptions = {}): Promise
     });
     const next = responses.shift();
     if (next === undefined) throw new Error("Unexpected model request");
-    const scripted = "respond" in next ? next.respond(context.messages) : next;
     const message: AssistantMessage = {
-      ...scripted,
+      ...next,
       api: currentModel.api,
       provider: currentModel.provider,
       model: currentModel.id,
@@ -212,16 +202,8 @@ export async function createSdkFixture(options: SdkFixtureOptions = {}): Promise
     return stream;
   };
 
-  const notifications: string[] = [];
-  const statuses: (string | undefined)[] = [];
-  const base = session.extensionRunner.getUIContext();
-  const uiContext: ExtensionUIContext = {
-    ...base,
-    notify: (message) => notifications.push(message),
-    setStatus: (_key, text) => statuses.push(text),
-  };
-  await session.bindExtensions({ mode: options.mode ?? "rpc", uiContext });
-  return { session, cwd, turns, responses, notifications, statuses };
+  await session.bindExtensions({ mode: "rpc", uiContext: session.extensionRunner.getUIContext() });
+  return { session, cwd, turns, responses };
 }
 
 /** Shut down every fixture session the way Pi does on quit, then delete its directories. */
