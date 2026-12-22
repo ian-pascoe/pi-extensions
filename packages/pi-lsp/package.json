@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@ian-pascoe/pi-utils": "^0.13.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^8.0.0",
     "vscode-languageserver-protocol": "^3.18.5"
   },
   "devDependencies": {
