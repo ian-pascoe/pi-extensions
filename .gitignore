@@ -22,3 +22,6 @@ tools/pi-dap-vscode-js-debug/js-debug/
 tools/pi-dap-vscode-js-debug/.fetch-*/
 # Vitest reports (attachments, blob reports)
 .vitest/
+
+# offrig local overrides
+offrig.local.toml
