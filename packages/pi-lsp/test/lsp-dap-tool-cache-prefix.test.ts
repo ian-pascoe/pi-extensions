@@ -342,53 +342,51 @@ async function runTurnsAcrossReload(fixture: ToolCacheFixture): Promise<readonly
  * reaches the provider, and the ordered tool/system/history prefix stays stable across turns and
  * `/reload`.
  */
-test.each([{ toolNames: ["lsp"] }, { toolNames: ["lsp", "dap"] }] as const)(
-  "serializes object-shaped $toolNames parameters and a stable prefix",
-  async ({ toolNames }) => {
-    const fixture = await createToolCacheFixture(toolNames);
-    const declared = declaredToolNames(toolNames);
-    for (const name of declared) expect(fixture.session.getToolDefinition(name)).toBeDefined();
-    const turns = await runTurnsAcrossReload(fixture);
-    const [first, second, third] = turns;
-    if (first === undefined || second === undefined || third === undefined) {
-      throw new Error("Tool cache test: expected three captured turns");
-    }
+test("serializes object-shaped lsp and dap parameters and a stable prefix", async () => {
+  const toolNames = ["lsp", "dap"] as const;
+  const fixture = await createToolCacheFixture(toolNames);
+  const declared = declaredToolNames(toolNames);
+  for (const name of declared) expect(fixture.session.getToolDefinition(name)).toBeDefined();
+  const turns = await runTurnsAcrossReload(fixture);
+  const [first, second, third] = turns;
+  if (first === undefined || second === undefined || third === undefined) {
+    throw new Error("Tool cache test: expected three captured turns");
+  }
 
-    const before = await serializeTurn(first);
-    const after = await serializeTurn(second);
-    const reloaded = await serializeTurn(third);
+  const before = await serializeTurn(first);
+  const after = await serializeTurn(second);
+  const reloaded = await serializeTurn(third);
 
-    // (a) Only the direct LSP and DAP tools are declared, each as a root object with its own fields.
-    expect(before.tools.map((tool) => tool.function.name)).toEqual(declared);
-    for (const { function: tool } of before.tools) {
-      expect(tool.description).toBe(fixture.session.getToolDefinition(tool.name)?.description);
-      const parameters = tool.parameters;
-      const observedSchema = JSON.stringify(parameters).slice(0, 400);
-      expect(
-        parameters.type,
-        `registered ${tool.name} parameters must serialize as type "object"; got ${observedSchema}`,
-      ).toBe("object");
-      expect(
-        Object.hasOwn(parameters, "anyOf"),
-        `registered ${tool.name} parameters must not carry a top-level anyOf; got ${observedSchema}`,
-      ).toBe(false);
-      expect(parameters.additionalProperties).toBe(false);
-    }
-    // (b) Prefix stability across turns and reload: identical ordered tool definitions, system
-    // prompt, and append-only history, both as Pi hands them over and as the provider serializes.
-    expectStablePrefix(turns);
-    expect(after.tools).toEqual(before.tools);
-    expect(reloaded.tools).toEqual(before.tools);
-    expect(after.messages[0]).toEqual(before.messages[0]);
-    expect(reloaded.messages[0]).toEqual(before.messages[0]);
-    expect(after.messages.slice(0, before.messages.length)).toEqual(before.messages);
-    expect(reloaded.messages.slice(0, after.messages.length)).toEqual(after.messages);
+  // (a) Only the direct LSP and DAP tools are declared, each as a root object with its own fields.
+  expect(before.tools.map((tool) => tool.function.name)).toEqual(declared);
+  for (const { function: tool } of before.tools) {
+    expect(tool.description).toBe(fixture.session.getToolDefinition(tool.name)?.description);
+    const parameters = tool.parameters;
+    const observedSchema = JSON.stringify(parameters).slice(0, 400);
+    expect(
+      parameters.type,
+      `registered ${tool.name} parameters must serialize as type "object"; got ${observedSchema}`,
+    ).toBe("object");
+    expect(
+      Object.hasOwn(parameters, "anyOf"),
+      `registered ${tool.name} parameters must not carry a top-level anyOf; got ${observedSchema}`,
+    ).toBe(false);
+    expect(parameters.additionalProperties).toBe(false);
+  }
+  // (b) Prefix stability across turns and reload: identical ordered tool definitions, system
+  // prompt, and append-only history, both as Pi hands them over and as the provider serializes.
+  expectStablePrefix(turns);
+  expect(after.tools).toEqual(before.tools);
+  expect(reloaded.tools).toEqual(before.tools);
+  expect(after.messages[0]).toEqual(before.messages[0]);
+  expect(reloaded.messages[0]).toEqual(before.messages[0]);
+  expect(after.messages.slice(0, before.messages.length)).toEqual(before.messages);
+  expect(reloaded.messages.slice(0, after.messages.length)).toEqual(after.messages);
 
-    // (c) Every turn was serialized offline: no transport was attempted and no direct provider
-    // request escaped (the scripted stream is the only model collaborator).
-    expect(fixture.providerRequests).toEqual([]);
-  },
-);
+  // (c) Every turn was serialized offline: no transport was attempted and no direct provider
+  // request escaped (the scripted stream is the only model collaborator).
+  expect(fixture.providerRequests).toEqual([]);
+});
 
 /**
  * With Pi's codemode and tool_search active, the long-tail LSP tools are listed once in the

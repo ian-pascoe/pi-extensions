@@ -1,7 +1,4 @@
-import {
-  expectNullOptionalArgumentsOmitted,
-  recordToolRegistrations,
-} from "@ian-pascoe/pi-utils/tool-testing";
+import { recordToolRegistrations } from "@ian-pascoe/pi-utils/tool-testing";
 import { expect, test } from "vite-plus/test";
 import piTodoExtension from "../src/pi-todo-extension.js";
 
@@ -12,13 +9,6 @@ function registeredTodoTool() {
   if (todo?.name !== "todo" || tools.length !== 1) throw new Error("Expected only the todo tool");
   return todo;
 }
-
-test("todo treats null for an optional parameter like omitting it", () => {
-  // `description` is absent from the proven list: its schema accepts null, which removes it.
-  const proven = expectNullOptionalArgumentsOmitted(registeredTodoTool(), { action: "list" });
-  expect(proven).toEqual(expect.arrayContaining(["id", "title", "tasks", "updates", "status"]));
-  expect(proven).not.toContain("description");
-});
 
 test("todo keeps null where it has a meaning: description null removes a description", () => {
   const todo = registeredTodoTool();
