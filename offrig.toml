@@ -1,0 +1,18 @@
+# offrig Environment for pi-extensions (TypeScript / pnpm / Vite+ monorepo).
+# Personal Rig selection and local overrides belong in gitignored `offrig.local.toml`.
+# node, pnpm, and viteplus are pinned in mise.toml and installed in Layer 0.
+
+[deps]
+lockfiles = ["pnpm-lock.yaml", "pnpm-workspace.yaml"]
+command = "CI=1 pnpm install --frozen-lockfile"
+
+[sync]
+remote_only = ["dist"]
+
+[resources]
+cpu = 4
+memory_mib = 8192
+disk_mib = 10240
+
+[run.env]
+CI = "1"
