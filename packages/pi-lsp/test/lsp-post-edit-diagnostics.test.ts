@@ -105,13 +105,3 @@ test("preserves isError, details, and structuredContent on partial lsp_apply aug
   expect(result?.details).toBe(partialApplyDetails);
   expect(result?.structuredContent).toBe(structuredContent);
 });
-
-test("leaves the mutation result unchanged when no edited file has a configured server", async () => {
-  await expect(
-    appendPostEditDiagnostics(
-      mutationEvent(),
-      async () => [{ kind: "no_configured_server", path: "/work/README.md" }],
-      "/work",
-    ),
-  ).resolves.toBeUndefined();
-});

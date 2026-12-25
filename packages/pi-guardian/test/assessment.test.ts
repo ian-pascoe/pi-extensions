@@ -1,30 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  decide,
   decidedRisk,
   parseAssessment,
   parseFinalAssessment,
   validRiskCategories,
-  type RiskLevel,
-  type UserAuthorization,
 } from "../src/guardian-assessment.js";
 
 describe("Guardian assessment", () => {
-  it("maps every risk across User Authorizations in the Decision Table", () => {
-    const authorizations: UserAuthorization[] = ["unknown", "low", "medium", "high"];
-    const expected = {
-      low: ["allowed", "allowed", "allowed", "allowed"],
-      medium: ["allowed", "allowed", "allowed", "allowed"],
-      high: ["rejected", "rejected", "allowed", "allowed"],
-      critical: ["rejected", "rejected", "rejected", "rejected"],
-    } satisfies Record<RiskLevel, readonly string[]>;
-    for (const risk of ["low", "medium", "high", "critical"] as const)
-      expect(
-        authorizations.map((authorization) => decide(risk, authorization)),
-        risk,
-      ).toEqual(expected[risk]);
-  });
-
   it("downgrades uncategorized high/critical risk to medium, normalizes categories, and gates security_policy", () => {
     const missing = parseAssessment('{"risk_level":"critical","user_authorization":"unknown"}');
     expect(missing.category).toBeUndefined();

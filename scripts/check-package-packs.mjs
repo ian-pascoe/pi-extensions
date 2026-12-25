@@ -363,8 +363,13 @@ try {
   const piUtilsVersion = workspaces.find(({ manifest }) => manifest.name === piUtilsPackageName)
     ?.manifest.version;
   assertPackCondition(piUtilsVersion !== undefined, `workspace omits ${piUtilsPackageName}`);
+  const piUtilsWorkspace = workspaces.find(({ manifest }) => manifest.name === piUtilsPackageName);
+  const extensionWorkspaces = workspaces.filter(
+    ({ manifest }) => manifest.name !== piUtilsPackageName,
+  );
+  assertPackCondition(piUtilsWorkspace !== undefined, `workspace omits ${piUtilsPackageName}`);
   let piUtilsTarballPath;
-  for (const { manifest, packageDirectory } of workspaces) {
+  async function verifyWorkspace({ manifest, packageDirectory }) {
     const packed = await packWorkspace(manifest, packageDirectory, packDirectory);
     validatePackedFileList(manifest.name, packed.files);
     const tarballPath = resolve(packDirectory, basename(packed.filename));
@@ -385,6 +390,17 @@ try {
     );
     if (manifest.name !== piUtilsPackageName) await rm(tarballPath, { force: true });
   }
+  await verifyWorkspace(piUtilsWorkspace);
+  const concurrency = 4;
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, extensionWorkspaces.length) }, async () => {
+      while (nextIndex < extensionWorkspaces.length) {
+        const current = extensionWorkspaces[nextIndex++];
+        if (current) await verifyWorkspace(current);
+      }
+    }),
+  );
 } finally {
   await rm(packDirectory, { recursive: true, force: true });
 }

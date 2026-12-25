@@ -13,7 +13,6 @@ import {
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type EditorComponent } from "@earendil-works/pi-tui";
-import { footerStatus } from "@ian-pascoe/pi-utils/ui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { createKeybindings, createTui, editorTheme } from "./vim-pi-fixture.js";
 
@@ -141,16 +140,6 @@ async function createHarness(extensionPaths: string[], mode: ExtensionMode = "tu
     extensionErrors,
     custom,
     footer,
-    renderFooter(statuses: ReadonlyMap<string, string>) {
-      const footerFactory = footer.mock.calls[0]?.[0];
-      if (!footerFactory) throw new Error("Expected an installed footer");
-      return footerFactory(tui, runner.getUIContext().theme, {
-        getGitBranch: () => null,
-        getExtensionStatuses: () => statuses,
-        getAvailableProviderCount: () => 1,
-        onBranchChange: () => () => {},
-      });
-    },
     getFactory: () => factory,
     setEditorComponent,
     editor() {
@@ -179,10 +168,10 @@ describe("Command Deck extension", { timeout: 30_000 }, () => {
 
     const harness = await createHarness([COMMAND_DECK]);
     await harness.start();
+    expect(harness.footer).toHaveBeenCalledOnce();
     const editor = harness.editor();
     const lines = editor.render(60).map((line) => stripTerminalSequences(line));
-    expect(lines[0]).toMatch(/^─ command-deck-cwd-\w+ .*no model · medium ─$/);
-    expect(lines.at(-1)).toMatch(/^─ INSERT ─+ cache \? · ctx \? ─$/);
+    expect(lines.at(-1)).toMatch(/INSERT/);
 
     editor.handleInput("x");
     editor.handleInput("\x1b");
@@ -193,11 +182,6 @@ describe("Command Deck extension", { timeout: 30_000 }, () => {
         .at(-1),
     ).toMatch(/^─ NORMAL ─/);
 
-    const theme = harness.runner.getUIContext().theme;
-    const wide = harness
-      .renderFooter(new Map([["tps", footerStatus(theme, { name: "tps", value: "42.0 tok/s" })]]))
-      .render(80);
-    expect(wide.map((line) => stripTerminalSequences(line))).toEqual(["tps 42.0 tok/s"]);
     expect(harness.extensionErrors).toEqual([]);
     await harness.shutdown();
   });

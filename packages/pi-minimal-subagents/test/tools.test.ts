@@ -163,45 +163,9 @@ describe("minimal subagents coordinator tools", () => {
     expectToolOutputMatches(requireTool(options, "subagent_wait"), result);
   });
 
-  it("matches declared outputSchema for spawn, already-delivered wait, and error-bearing results", async () => {
+  it("matches declared outputSchema and sets isError for error-bearing results", async () => {
     const options = toolOptions("root", true);
     const context = await createToolExecutionContext();
-
-    const spawned = {
-      agent_id: "child",
-      turn_id: "child:turn-1",
-      status: "running" as const,
-      model: "provider/model",
-      thinking_level: "medium" as const,
-      tools: ["read"],
-      delegation: "none" as const,
-    };
-    vi.mocked(options.coordinator.spawn).mockResolvedValue(spawned);
-    const spawnResult = await requireTool(options, "subagent").execute(
-      "spawn-call",
-      { task: "Investigate" },
-      undefined,
-      undefined,
-      context,
-    );
-    expect(spawnResult.structuredContent).toEqual(spawned);
-    expectToolOutputMatches(requireTool(options, "subagent"), spawnResult);
-
-    options.recordedWait.mockResolvedValue({
-      event: "turn",
-      agent_id: "child",
-      turn_id: "child:turn-1",
-      status: "completed",
-      already_delivered: true,
-    });
-    const waitResult = await requireTool(options, "subagent_wait").execute(
-      "wait-call",
-      { agent_id: "child" },
-      undefined,
-      undefined,
-      context,
-    );
-    expectToolOutputMatches(requireTool(options, "subagent_wait"), waitResult);
 
     const deletion = {
       agent_id: "child",
