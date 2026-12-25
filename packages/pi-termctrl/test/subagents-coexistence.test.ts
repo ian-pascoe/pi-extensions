@@ -327,8 +327,10 @@ test("a child agent's shutdown stops only its entries and no Exit notification c
   );
   await parent.session.prompt("What is running?");
   await settle(parent.session);
-  const toolResult = parent.turns.at(-1)?.messages.find((message) => message.role === "toolResult");
-  const listed = JSON.stringify(toolResult && "content" in toolResult ? toolResult.content : "");
+  const lastMessage = parent.turns.at(-1)?.messages.at(-1);
+  const listed = JSON.stringify(
+    lastMessage && "content" in lastMessage ? lastMessage.content : "",
+  );
   expect(listed).toContain("t1 running");
   expect(listed).toContain("b1 running");
   expect(listed).not.toContain("t2");
