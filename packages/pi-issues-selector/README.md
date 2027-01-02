@@ -91,7 +91,7 @@ and `glab` do:
 3. else `upstream`, `github`, `origin`, `gitlab`;
 4. else the first remote that counts.
 
-A remote counts when its URL parses (`https://`, `git@host:`, `ssh://`) and the path
+A remote counts when its URL parses (`https://`, `http://`, `git@host:`, `ssh://`) and the path
 is one an Issue Host accepts: on a built-in host, that host's own grammar (so
 `https://github.com/a/b/c`, a local path, or a `file://` URL is skipped, as it always
 was); on any other host, either service's grammar. Two cases follow from that, both

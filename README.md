@@ -127,7 +127,7 @@ pi install git:github.com/ian-pascoe/pi-extensions@<tag-or-commit>
   it estimates four characters per token.
 - Pi Formatter requires separately installed formatter binaries.
 - Pi LSP requires separately installed language-server binaries. This repository
-  uses the installed `tsrs --lsp --stdio` server (a Rust port of TypeScript 7).
+  uses `vp exec tsrs --lsp --stdio` for the workspace-pinned `tsrs` server (a Rust port of TypeScript 7).
 - Pi DAP requires a separately managed Debug Adapter executable. The repository's
   `vscode-js-debug` fixture supports its local Node smoke profile; a script downloads
   and hash-verifies it, and its files are not packed or installed with `@ian-pascoe/pi-dap`.
@@ -138,8 +138,8 @@ pi install git:github.com/ian-pascoe/pi-extensions@<tag-or-commit>
 - Pi Termctrl Terminals need the `termctrl` binary that `@kitlangton/terminal-control`
   installs for macOS and GNU/Linux on arm64 or x64. Elsewhere only the `bash`
   replacement and Background jobs work.
-- Pi Issues Selector's `#` completion needs the GitHub CLI (`gh`) signed in to the repository's host; conversion needs nothing.
-- Pi Guardian is enabled by default and reviews the tool calls its Tool Policies send to review with the session's model unless configured; load it last so no later extension rewrites reviewed arguments.
+- Pi Issues Selector's `#` (and GitLab `!`) completion needs the host's CLI — the GitHub CLI (`gh`) or GitLab CLI (`glab`) — signed in to the repository's host; conversion needs nothing.
+- Pi Guardian is disabled by default; once enabled, it reviews the tool calls its Tool Policies send to review with the session's model unless configured, and should load last so no later extension rewrites reviewed arguments.
 - Pi Advisor is disabled by default. Loaded Context Management requires all three private context-tool grants; incompatible tool exposure pauses review rather than expanding permissions.
 
 See package READMEs for configuration. The repository MIT license covers
@@ -150,7 +150,7 @@ provenance.
 
 `mise.toml` pins the required Node, pnpm, and Vite+ (`vp`) versions; run `mise install` to get them, and keep them on `PATH` (for example with `mise activate`). pnpm installs dependencies, and Vite+ runs the tests, formatting, linting, Git hooks, and tasks: run scripts with `vp run <script>`, and format and lint with `vp check` (`vp check --fix` applies fixes). tsrs is the typechecker. See [ADR 0012](docs/adr/0012-vite-plus-runs-the-toolchain-pnpm-installs.md).
 
-Published packages support Node `>=22.19.0` and Pi `>=0.99.0`, the first release with the tool exposure, output schema, and built-in extension APIs they use. The repository develops and tests against Pi `1.0.0`. Pi Command Deck reaches private editor fields and falls back to Pi's plain editor where they differ.
+Published packages support Node `>=22.19.0` and Pi `>=1.1.0`, which provides the tool exposure, output schema, built-in extension, and tool-rendering APIs they use. The repository develops and tests against Pi `1.5.2`. Pi Command Deck reaches private editor fields and falls back to Pi's plain editor where they differ.
 
 ```bash
 pnpm install

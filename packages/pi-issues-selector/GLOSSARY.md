@@ -9,7 +9,7 @@ An explicit mention of a GitHub issue or pull request, or a GitLab issue or merg
 _Avoid_: PR reference, MR reference, merge request reference, ticket mention, issue link
 
 **Issue Host**:
-The hosting service (GitHub or GitLab) serving a remote's host name, recognised built in (`github.com`, `gitlab.com`) or from a host the service's CLI is signed in to or told to use (`gh`'s `hosts.yml` and `GH_HOST`; `glab`'s `config.yml`).
+The hosting service (GitHub or GitLab) serving a remote's host name, recognised built in (`github.com`, `ssh.github.com`, `*.ghe.com`, `gitlab.com`) or from a host the service's CLI is signed in to or told to use (`gh`'s `hosts.yml` and `GH_HOST`; `glab`'s `config.yml`).
 _Avoid_: forge, provider, platform
 
 **Issue Repository**:

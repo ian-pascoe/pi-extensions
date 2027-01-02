@@ -143,7 +143,8 @@ in a separate `background_jobs` section, its Background jobs with their log
 paths.
 
 `terminal_wait` blocks until one of the caller's Terminals or Background jobs
-exits: those listed in `ids`, otherwise every one still running. It returns
+exits: those listed in `ids`, otherwise every one of yours still running or whose
+exit has not yet been reported. It returns
 every exit by then, in the same form as an Exit notification, plus what is still
 running, and those exits send no Exit notification. It also returns when
 `wait_ms` runs out, when the call is aborted, or as a Steer Yield with
@@ -168,7 +169,9 @@ by the shorter tail below. A command becomes a Background job in three ways:
 
 - **`background: true`** waits 2 s. A command that finishes first returns an
   ordinary result; otherwise the call returns a background result. If the cap
-  is reached during those 2 s, the command stays in the foreground.
+  is reached during those 2 s, the command stays in the foreground. When the
+  cap is already full, `background: true` rejects the call before running the
+  command and lists the caller's live entries.
 - **Ctrl+B** while an agent `bash` call runs moves every running call to the
   background. At other times Ctrl+B stays the editor's cursor-left.
 - **Steer Yield**: when a Queued Steer becomes pending for the session, every
@@ -202,10 +205,11 @@ full-output file when Pi also cut the output, otherwise one Pi Termctrl writes b
 it in `$TMPDIR` (like Pi's, it is not deleted). The tool description names the limits in force. Set `bashTail` to `false`
 or `0` to restore Pi's limits. Values above Pi's limits are rejected, and an object with no valid field leaves a lower layer's setting in place.
 
-A Background job's log is deleted when the job is stopped, when the user
-removes it in `/ps`, or when its session shuts down for any reason except
-reload. `bash` calls from `codemode` scripts behave the same. User `!` commands
-are not affected.
+A Background job's log is deleted when the agent stops the job with
+`terminal_stop`, when the user removes it in `/ps`, or when its session shuts
+down for any reason except reload. Stopping a job with `k` in `/ps` leaves the
+exited entry and its log in place. `bash` calls from `codemode` scripts behave
+the same. User `!` commands are not affected.
 
 **Conflict:** only one extension can own `bash`. Set `"replaceBash": false` when
 another extension registers `bash`; Pi's `bash` is then untouched and the
@@ -240,8 +244,9 @@ notification), `x` removes an exited entry, `Esc` closes. The footer shows
 The `terminal_*` tools render like `bash` in the transcript: a header with the
 tool name and target, the last 5 screen lines (`ctrl+o` expands), and a `Took`
 footer. Exit notifications show one row per exit, marked `✓` for a clean exit and
-`■` otherwise. In RPC mode `/ps` sends a one-line summary;
-print mode has no UI but keeps the tools and notifications.
+`■` otherwise. In RPC mode `/ps` sends a text summary with one line per entry
+(or "Nothing is running."); print mode has no UI but keeps the tools and
+notifications.
 
 ## Lifecycle
 

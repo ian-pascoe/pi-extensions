@@ -14,7 +14,7 @@ pi -e ./src/index.ts
 
 The extension measures streamed assistant text, thinking, and tool-call deltas. It shows a waiting `tps` status when an agent starts, replaces it with live rounded throughput while output streams, clears it when the agent ends, and sends an informational final notification. It prefers the provider's **Official Output Count**, falls back to an optional `tiktoken` **Tokenized Output Count**, and finally uses an **Estimated Output Count** of four characters per token.
 
-`tiktoken` is optional. Without it, Pi continues to work and uses provider usage or the estimate. The tokenizer encoder is cached by model for the process lifetime.
+`tiktoken` is optional. Without it, Pi continues to work and uses provider usage or the estimate. The tokenizer encoder is cached for the active model across messages and agent runs for the process lifetime; switching models loads the new model's encoder.
 
 There are no user settings.
 
