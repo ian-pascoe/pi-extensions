@@ -413,9 +413,11 @@ context are not restored.
 ## Capabilities and persistence
 
 Child sessions are persistent Pi sessions. Their launch contracts bound model,
-tool, project-context, session-context, delegation, and depth capabilities at
-creation; reloading does not silently broaden them. The default maximum depth
-is two levels beneath the interactive Root Agent.
+tool, project-context, session-context, and delegation capabilities at creation;
+reloading does not silently broaden them. The current
+`minimalSubagents.maxSubagentDepth` setting controls restored children's
+Coordinator Tool availability and future spawns. The default maximum depth is
+two levels beneath the interactive Root Agent.
 
 The extension registers six coordinator tools for the Root Agent and fanout
 children below the depth cap: `subagent`, `agent_message`, `subagent_wait`, `subagent_status`,
@@ -604,11 +606,12 @@ Coordinator tool calls and results stay readable without expanding. A
 the child's tool-call count and, on a tree rail, the latest work of the turn
 being waited on, rendered with Pi's own message and tool components as in the
 `/subagents` viewer and refreshed each second; collapsed, the rail keeps the
-newest items within 20 lines. A settled wait shows the child's output as
+newest items within 10 lines. A settled wait shows the child's output as
 Markdown, or its error, with duration, tokens, and cost. Long text previews its
-first 10 lines, like Pi's `read`. Every collapsed result ends its first line
-with Pi's tool-expansion hint (normally Ctrl+O), which reveals the rest and the
-full detail. Automatic agent results and messages preview the same way.
+first 10 lines, like Pi's `read`. A collapsed result with no preview ends its
+summary line with Pi's tool-expansion hint (normally Ctrl+O); one with a long
+preview shows the hint after its preview lines, and the key reveals the rest
+and the full detail. Automatic agent results and messages preview the same way.
 
 In TUI mode, `/subagents` or `/subagents status` opens a large, centered,
 overlay in Pi's selector frame. Up/Down selects a Child Agent; Enter opens its Child Session

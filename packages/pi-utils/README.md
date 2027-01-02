@@ -16,23 +16,23 @@ Pi-hosted extensions can import `discoverPiAgentSession` from `@ian-pascoe/pi-ut
 
 The Pi packages and `typebox` are optional peers; Pi's extension loader supplies them to Pi-hosted extensions, so install them yourself only outside Pi. The default entrypoint and `./locked-file-update` load none of them, so standalone terminal utilities can use them without Pi.
 
-| Subpath                        | Needs at runtime                                                                 |
-| ------------------------------ | -------------------------------------------------------------------------------- |
-| `./pi-agent-session-discovery` | Nothing; the caller passes `AgentSession` from `@earendil-works/pi-coding-agent` |
-| `./evidence`                   | `@earendil-works/pi-coding-agent` (`convertToLlm`, `estimateTokens`)             |
-| `./token-calibration`          | Nothing                                                                          |
-| `./agent-lineage`              | `typebox`                                                                        |
-| `./secret-registry`            | Nothing                                                                          |
-| `./queued-steer`               | Nothing                                                                          |
-| `./prose-references`           | `@earendil-works/pi-tui` (`Marked`)                                              |
-| `./layered-settings`           | `typebox`                                                                        |
-| `./null-optional-arguments`    | `typebox`                                                                        |
-| `./string-enum`                | `typebox`                                                                        |
-| `./tool-testing`               | `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, and `typebox`        |
-| `./settings-menu`              | `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`                   |
-| `./settings-command`           | Nothing; its declarations reference `@earendil-works/pi-tui` types               |
-| `./ui`                         | `@earendil-works/pi-coding-agent` (`keyText`) and `@earendil-works/pi-tui`       |
-| `./ui-testing`                 | `@earendil-works/pi-tui` (`visibleWidth`)                                        |
+| Subpath                        | Needs at runtime                                                                                            |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `./pi-agent-session-discovery` | Nothing; the caller passes `AgentSession` from `@earendil-works/pi-coding-agent`                            |
+| `./evidence`                   | `@earendil-works/pi-coding-agent` (`convertToLlm`, `estimateTokens`)                                        |
+| `./token-calibration`          | Nothing                                                                                                     |
+| `./agent-lineage`              | `typebox`                                                                                                   |
+| `./secret-registry`            | Nothing                                                                                                     |
+| `./queued-steer`               | Nothing                                                                                                     |
+| `./prose-references`           | `@earendil-works/pi-tui` (`Marked`)                                                                         |
+| `./layered-settings`           | `typebox`                                                                                                   |
+| `./null-optional-arguments`    | `typebox`                                                                                                   |
+| `./string-enum`                | `typebox`                                                                                                   |
+| `./tool-testing`               | `@earendil-works/pi-ai` and `typebox` (declarations also reference `@earendil-works/pi-coding-agent` types) |
+| `./settings-menu`              | `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`                                              |
+| `./settings-command`           | Nothing; its declarations reference `@earendil-works/pi-tui` types                                          |
+| `./ui`                         | `@earendil-works/pi-coding-agent` (`keyText`) and `@earendil-works/pi-tui`                                  |
+| `./ui-testing`                 | `@earendil-works/pi-tui` (`visibleWidth`)                                                                   |
 
 Type-only imports from `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` are erased from the compiled JavaScript, but the published declarations reference them, so TypeScript consumers outside Pi need those packages installed to type-check.
 
@@ -83,7 +83,7 @@ The rule, which `omitNullOptionalArguments(schema, args)` implements for the hel
 - A `null` for a required property is never repaired; validation reports it as before.
 - The arguments are never mutated, and the same object is returned when nothing changes.
 
-`@ian-pascoe/pi-utils/tool-testing` holds the shared test helpers: `expectNullOptionalArgumentsOmitted(tool, args?, skip?)` proves every top-level optional parameter that rejects `null` behaves like omitting it (arguments default to a sample built from the schema), `recordToolRegistrations()` runs an extension factory against a recording stand-in for `ExtensionAPI`, `withoutPreparedArguments(factory)` registers the same tools without `prepareArguments` for a before/after comparison of what a real Pi session declares to the model, and `toolDeclarations(tools)` serializes ordered declarations for a byte comparison; `expectToolOutputMatches(tool, result)` throws, naming the tool, unless a result's `structuredContent` conforms to the tool's `outputSchema` (codemode hands a script `structuredContent` only for tools that declare one, and the text otherwise), with `toolOutputViolations(tool, result)` as its non-throwing core; and `recordToolOutputs(getToolDefinition)` returns an `extension` that records every `tool_result` of an SDK session, nested codemode calls included, with the declaration its tool had at that moment, and a `check()` that throws one error listing every violation. Load that `extension` last, so it sees results after other extensions' `tool_result` handlers such as redaction, pass `(name) => session.getToolDefinition(name)` as `getToolDefinition`, and call `check()` once the prompts finish, for example in `onTestFinished`.
+`@ian-pascoe/pi-utils/tool-testing` holds the shared test helpers: `expectNullOptionalArgumentsOmitted(tool, args?, skip?)` proves every top-level optional parameter that rejects `null` behaves like omitting it (arguments default to a sample built from the schema), `recordToolRegistrations()` returns `{ pi, tools }`, a recording stand-in for `ExtensionAPI` that an extension factory runs against to capture its `registerTool` calls, `withoutPreparedArguments(factory)` registers the same tools without `prepareArguments` for a before/after comparison of what a real Pi session declares to the model, and `toolDeclarations(tools)` serializes ordered declarations for a byte comparison; `expectToolOutputMatches(tool, result)` throws, naming the tool, unless a result's `structuredContent` conforms to the tool's `outputSchema` (codemode hands a script `structuredContent` only for tools that declare one, and the text otherwise), with `toolOutputViolations(tool, result)` as its non-throwing core; and `recordToolOutputs(getToolDefinition)` returns an `extension` that records every `tool_result` of an SDK session, nested codemode calls included, with the declaration its tool had at that moment, and a `check()` that throws one error listing every violation. Load that `extension` last, so it sees results after other extensions' `tool_result` handlers such as redaction, pass `(name) => session.getToolDefinition(name)` as `getToolDefinition`, and call `check()` once the prompts finish, for example in `onTestFinished`.
 
 ## String enum parameters
 

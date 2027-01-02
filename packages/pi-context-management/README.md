@@ -4,7 +4,7 @@
 
 Requires Node `>=22.19.0`, Pi `>=1.1.0`, and a Pi runtime exposing the required checkpoint capabilities. The adapter checks runtime methods, writable hooks, and native append ownership rather than requiring an exact Pi version. Missing or lost capabilities fail closed before checkpoint mutation.
 
-Development dependencies and the native compaction scheduling regression baseline are pinned to Pi `1.0.0`. Runtime checks validate interface shape, not persistence ordering or compatibility with every future Pi release. Pi still lacks arbitrary-time checkpoint mutation through its public extension API.
+Development dependencies and the native compaction scheduling regression baseline are pinned to Pi `1.5.2`. Runtime checks validate interface shape, not persistence ordering or compatibility with every future Pi release. Pi still lacks arbitrary-time checkpoint mutation through its public extension API.
 
 ## Install
 
@@ -21,7 +21,7 @@ pi -e ./packages/pi-context-management/src/index.ts
 | `context_notes`    | List, read, write, append, delete, copy, or literally search named Markdown Notes.                                       |
 | `context_history`  | Browse Context Windows and entries, read exact recorded entry JSON, or perform case-sensitive literal search.            |
 | `context_rollover` | Save an explicit agent-written Handoff and request an immediate native Context Checkpoint after the complete tool batch. |
-| `/context`         | Inspect Pi's native context usage and compaction settings, Notes, and recent Context Windows.                            |
+| `/context`         | Inspect Pi's native context usage and retention settings, Notes, and recent Context Windows.                             |
 | `/compact`         | Ask the agent to update Notes, write a fresh Handoff, roll over, and then wait for the next user input.                  |
 | `/rollover`        | Request the same pausing preparation directly, including when native compaction has no history to compact.               |
 
@@ -57,7 +57,7 @@ Tool `annotations` (MCP semantics, reported by `pi.getAllTools()` and never sent
 
 ## Transcript previews
 
-Note writes/appends and Rollover Handoffs display their text as tool arguments stream in. Collapsed previews use at most eight rendered lines, including the heading and any omission notice, and follow the newest text. Expand the tool output to read the full text. Completed writes and Rollover requests retain the preview; a saved Handoff still indicates a request, not a completed checkpoint. Other operations keep their compact summaries.
+Note writes/appends and Rollover Handoffs display their text as tool arguments stream in. Collapsed previews keep the first ten lines of that text, followed by Pi's expand hint, below the tool header; expand the tool output to read the full text. Completed writes and Rollover requests retain the preview; a saved Handoff still indicates a request, not a completed checkpoint. Other operations keep their compact summaries.
 
 ## Context Windows
 
@@ -101,7 +101,7 @@ Use Pi's native `compaction` settings in global `~/.pi/agent/settings.json` or t
 }
 ```
 
-These are Pi's defaults: `enabled` controls automatic compaction, `reserveTokens` controls its headroom, and `keepRecentTokens` controls recent-history retention for native compaction and Emergency Rollover. Disabling automatic compaction leaves manual compaction and explicit Rollover available. `/context` reports native usage and settings, not a separate estimate.
+These are Pi's defaults: `enabled` controls automatic compaction, `reserveTokens` controls its headroom, and `keepRecentTokens` controls recent-history retention for native compaction and Emergency Rollover. Disabling automatic compaction leaves manual compaction and explicit Rollover available. `/context` reports native usage and retention settings (`tailTokens` and `keepRecentTokens`), not a separate estimate.
 
 The normal Rollover Tail, the Context Limit, and Idle Rollover are configured under `contextManagement` in the same files; a trusted project overrides global settings key by key:
 

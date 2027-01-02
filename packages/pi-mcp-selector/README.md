@@ -72,7 +72,7 @@ does not matter, and neither does whether `codemode` is active.
   every server by name.
 - `&git` lists servers whose name contains `git` (case-insensitive, names that
   start with it first).
-- The popup appears only for an unquoted `&name` in prose, and only when a server
+- The popup appears only for an unescaped `&name` in prose, and only when a server
   matches. `&` is plain text in Markdown, so a lone `&` at the start of a line
   opens the popup too. While you type an HTML entity such as `&amp;` the popup
   may list matching servers, and it closes at `;`; the entity never converts.

@@ -493,10 +493,10 @@ readable.
 
 In Pi's interactive transcript, each LSP call follows Pi's built-in tool rendering. The header is
 the tool name (`lsp_hover`), the target position or preview, and any rename or search argument;
-expanding the row lists every argument. The result previews the tool output: location lists show
-15 lines like `grep`, everything else 10, each followed by Pi's `... (N more lines, ctrl+o to
-expand)` hint. A running call shows Pi's `Elapsed` footer and a finished one `Took`. Rendering uses
-Pi's active theme and native tool-output expansion controls.
+expanding the row lists every argument. The result previews the tool output: location lists and
+document/workspace symbol lists show 15 lines like `grep`, everything else 10, each followed by
+Pi's `... (N more lines, ctrl+o to expand)` hint. A running call shows Pi's `Elapsed` footer and a
+finished one `Took`. Rendering uses Pi's active theme and native tool-output expansion controls.
 
 ## Workspace Edit Preview and apply
 

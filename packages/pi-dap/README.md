@@ -149,9 +149,10 @@ use one call to interrupt another's execution wait: a `dap_pause` started with
 `dap_continue` runs only after the wait ends.
 
 Execution waits end on a stop, exit, cancellation, a Steer Yield, or
-`executionMs`; an execution timeout reports `running`. Request, startup, and shutdown timeouts
-are errors. A natural exit leaves a terminal snapshot available from
-`dap_status` until the next launch, with `exit_code` when it is known:
+`executionMs`; an execution timeout reports `running`. Request and startup
+timeouts are errors; shutdown is best effort within `shutdownMs`. A natural
+exit leaves a terminal snapshot available from `dap_status` until the next
+launch, with `exit_code` when it is known:
 
 - from the adapter's `exited` event;
 - with the Supported `vscode-js-debug` adapter, which sends none, from the
